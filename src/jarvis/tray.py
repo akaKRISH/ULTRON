@@ -31,6 +31,18 @@ _WM_NOTIFY = _WM_APP + 3
 _OPEN, _WAKE, _QUIT = 1001, 1002, 1003
 
 
+def is_running_copy() -> bool:
+    """Return True if another copy of Jarvis is already running (without summoning its window)."""
+    if not AVAILABLE:
+        return False
+    import win32gui
+
+    try:
+        return bool(win32gui.FindWindow(_CLASS, _TITLE))
+    except win32gui.error:
+        return False
+
+
 def summon_running_copy() -> bool:
     """Ask a copy of Jarvis that is already running to show its window. True if one was found."""
     if not AVAILABLE:
@@ -60,31 +72,21 @@ def login_command() -> str:
 def starts_at_login() -> bool:
     if not AVAILABLE:
         return False
-    import winreg
+    from . import startup
 
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, _RUN_KEY) as key:
-            value, _ = winreg.QueryValueEx(key, _RUN_NAME)
-    except OSError:
-        return False
-    return str(value) == login_command()
+    return startup.is_startup_installed()
 
 
 def set_start_at_login(enabled: bool) -> None:
-    """Add or remove Jarvis's own entry in the current user's sign-in list. Nothing system-wide is touched."""
+    """Enable or disable per-user Windows Task Scheduler logon startup."""
     if not AVAILABLE:
         return
-    import winreg
+    from . import startup
 
-    # A brand-new Windows account may not have this key yet, so it is created when missing.
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, _RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
-        if enabled:
-            winreg.SetValueEx(key, _RUN_NAME, 0, winreg.REG_SZ, login_command())
-            return
-        try:
-            winreg.DeleteValue(key, _RUN_NAME)
-        except FileNotFoundError:
-            pass
+    if enabled:
+        startup.install_startup()
+    else:
+        startup.remove_startup()
 
 
 class Tray:

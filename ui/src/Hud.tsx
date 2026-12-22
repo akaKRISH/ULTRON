@@ -436,14 +436,15 @@ export function VoiceOverlay() {
   const voice = useHud((s) => s.voice);
   if (!voice.active) return null;
   const bars = Array.from({ length: 40 }, (_, i) => voice.levels[voice.levels.length - 40 + i] ?? 0);
+  const waitingLabel = voice.ptt ? 'Push-to-talk listening… release mic to send' : 'Listening… say what you need';
   return (
     <div className="voice" role="status" aria-live="polite">
       <div className="voice__bars" aria-hidden="true">
         {bars.map((level, i) => <i key={i} style={{ transform: `scaleY(${Math.max(0.06, Math.min(1, level * 1.4))})` }} />)}
       </div>
-      <p className={`voice__text${voice.text ? '' : ' voice__text--waiting'}`}>{voice.text || 'Listening… say what you need'}</p>
+      <p className={`voice__text${voice.text ? '' : ' voice__text--waiting'}`}>{voice.text || waitingLabel}</p>
       <div className="voice__timer" aria-hidden="true"><i key={voice.startedAt} style={{ animationDuration: `${voice.windowS}s` }} /></div>
-      <p className="voice__hint">Listening for up to {voice.windowS} seconds · acts when you have finished</p>
+      <p className="voice__hint">{voice.ptt ? 'Push-to-talk active · say “stop speaking” or “cancel” anytime' : `Listening for up to ${voice.windowS} seconds · acts when you have finished`}</p>
     </div>
   );
 }

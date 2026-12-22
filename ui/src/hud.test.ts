@@ -107,9 +107,50 @@ describe('store reducer', () => {
     expect(s.voice.level).toBe(0);
   });
 
+  it('tracks wake/processing/speaking/error stages and skips duplicate submit when backend submitted', () => {
+    let s = run([{ type: 'voice.session', state: 'wake', text: '', ptt: true }]);
+    expect(s.voice).toMatchObject({ active: true, stage: 'wake', ptt: true });
+    s = run([{ type: 'voice.session', state: 'final', text: 'open chrome', submitted: true }], s);
+    expect(s.voice.active).toBe(false);
+    expect(s.voiceCommand).toBeNull();
+    s = run([{ type: 'voice.session', state: 'processing', text: 'open chrome' }], s);
+    expect(s.voice.stage).toBe('processing');
+    s = run([{ type: 'voice.session', state: 'speaking', text: '' }], s);
+    expect(s.voice.stage).toBe('speaking');
+    s = run([{ type: 'voice.session', state: 'error', text: '', error: 'Mic disconnected' }], s);
+    expect(s.voice).toMatchObject({ stage: 'error', error: 'Mic disconnected' });
+  });
+
   it('keeps 60 telemetry samples', () => {
     const t = { type: 'telemetry' as const, cpu_percent: 5, ram_percent: 6, ram_used_gb: 1, ram_total_gb: 16, gpu: null, disks: [], net_down_kbps: 0, net_up_kbps: 0, battery: null, top: [] };
     const s = run(Array.from({ length: 70 }, () => t));
     expect(s.series.cpu).toHaveLength(60);
+  });
+
+  it('stores incoming resources snapshot in store', () => {
+    const msg = {
+      type: 'resources' as const,
+      hardware: {
+        timestamp: '2026-11-29T00:00:00Z', os_name: 'Windows', os_version: '11',
+        cpu: { model: 'i5', architecture: 'AMD64', physical_cores: 8, logical_threads: 12, utilization_percent: 12, max_clock_mhz: 4400, current_clock_mhz: 3200 },
+        memory: { total_gb: 16, available_gb: 9, used_gb: 7, percent: 43.8, swap_total_gb: 4, swap_used_gb: 0.5, swap_percent: 12.5 },
+        gpus: [], primary_gpu: null, disks: [], battery: null, net_down_kbps: 0, net_up_kbps: 0, acceleration_apis: ['cuda'], top_processes: [],
+      },
+      software: {
+        scanned_at: '2026-11-29T00:00:00Z', ollama_running: true, ollama_version: '0.6', ollama_cuda_dirs: [],
+        lmstudio_running: false, omnivoice_python: '', omnivoice_cuda: false, winrt_ocr_langs: ['en-US'],
+        ffmpeg_path: '', hf_cache_dir: '', whisper_cache_dir: '', dev_tools: {}, local_models: [],
+      },
+      profile: {
+        profile: 'idle' as const, reason: 'default', max_agents: 2, max_bg_tasks: 2,
+        allow_embeddings: true, allow_omnivoice: true, prefer_cuda_stt: true, stt_model: 'small.en',
+        default_num_ctx: 4096, ollama_keep_alive: '5m', telemetry_interval_s: 1,
+      },
+      manual_profile: null, gpu_owner: '', workload_slots: {}, active_agents: [], bg_tasks: [],
+      active_model: null, benchmarks: [], decisions: [],
+    };
+    const s = run([msg]);
+    expect(s.resources?.profile.profile).toBe('idle');
+    expect(s.resources?.software.ollama_running).toBe(true);
   });
 });

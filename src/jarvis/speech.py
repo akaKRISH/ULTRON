@@ -70,6 +70,8 @@ TTS_ENGINES: tuple[Engine, ...] = (
     Engine("system", "Windows voice (on this computer)", "local", note="Private and instant."),
     Engine("edge_tts", "Microsoft Edge TTS (free, no key)", "edge_tts", "", "en-US-GuyNeural",
            note="FREE: no key needed, 400+ voices, natural quality."),
+    Engine("omnivoice", "OmniVoice Neural TTS (local CUDA GPU)", "omnivoice", "k2-fsa/OmniVoice", "male, warm, natural",
+           note="Local neural TTS via isolated GPU worker (evicts Ollama if VRAM tight; falls back on low RAM)."),
     Engine("piper", "Piper TTS (local neural voice)", "piper", "en_US-lessac-medium", "",
            note="FREE: local ONNX, fast, natural. No key needed."),
     Engine("openai", "OpenAI · GPT-4o mini TTS", "openai", "gpt-4o-mini-tts", "onyx"),
@@ -83,7 +85,7 @@ TTS_ENGINES: tuple[Engine, ...] = (
 )
 
 STT_FALLBACK_ORDER = ["groq", "nvidia", "deepgram", "openai", "assemblyai", "google_cloud", "azure", "elevenlabs", "local"]
-TTS_FALLBACK_ORDER = ["edge_tts", "piper", "groq", "openai", "deepgram", "elevenlabs", "system"]
+TTS_FALLBACK_ORDER = ["edge_tts", "omnivoice", "piper", "groq", "openai", "deepgram", "elevenlabs", "system"]
 
 
 def _engine(engines: tuple[Engine, ...], engine_id: str, settings: dict[str, Any]) -> tuple[Engine, str] | None:
@@ -104,7 +106,7 @@ def catalogue(settings: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
 
     def rows(engines: tuple[Engine, ...]) -> list[dict[str, Any]]:
         out = [{"id": e.id, "label": e.label, "note": e.note, "model": e.model, "voice": e.voice,
-                "ready": e.kind == "local" or (e.kind != "unavailable" and cloud_ok and secrets.has_key(e.id)),
+                "ready": e.kind in ("local", "omnivoice", "edge_tts", "piper") or (e.kind != "unavailable" and cloud_ok and secrets.has_key(e.id)),
                 "selectable": e.kind != "unavailable"} for e in engines]
         known = {e.id for e in engines}
         for spec in all_specs(settings):
@@ -283,14 +285,71 @@ def transcribe(pcm: Any, engine_id: str, settings: dict[str, Any], model: str = 
     raise RuntimeError(f"all STT engines failed: {'; '.join(errors)}")
 
 
-def _synthesize_edge_tts(text: str, voice: str = "en-US-GuyNeural") -> bytes:
+_CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
+_INLINE_CODE_RE = re.compile(r"`([^`]+)`")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def clean_speech_text(text: str) -> str:
+    """Normalise markdown assistant text into crisp spoken prose."""
+    cleaned = _CODE_BLOCK_RE.sub(" Code block omitted. ", text)
+    cleaned = _MD_LINK_RE.sub(r"\1", cleaned)
+    cleaned = _INLINE_CODE_RE.sub(r"\1", cleaned)
+    cleaned = re.sub(r"[*_#>~]+", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def split_sentences(text: str, *, min_chars: int = 18, max_chars: int = 240) -> list[str]:
+    """Split text into speakable sentence/clause chunks for low-latency streaming TTS."""
+    prose = clean_speech_text(text)
+    if not prose:
+        return []
+    raw_parts = [p.strip() for p in _SENTENCE_SPLIT_RE.split(prose) if p.strip()]
+    chunks: list[str] = []
+    for part in raw_parts:
+        while len(part) > max_chars:
+            cut = part.rfind(", ", 0, max_chars)
+            if cut < min_chars:
+                cut = part.rfind("; ", 0, max_chars)
+            if cut < min_chars:
+                cut = part.rfind(" ", 0, max_chars)
+            if cut < min_chars:
+                cut = max_chars
+            head = part[:cut].strip(" ,;")
+            if head:
+                chunks.append(head)
+            part = part[cut:].strip(" ,;")
+        if chunks and len(chunks[-1]) < min_chars and len(chunks[-1]) + 1 + len(part) <= max_chars:
+            chunks[-1] = f"{chunks[-1]} {part}"
+        elif part:
+            chunks.append(part)
+    if len(chunks) >= 2 and len(chunks[-1]) < min_chars and len(chunks[-2]) + 1 + len(chunks[-1]) <= max_chars:
+        chunks[-2] = f"{chunks[-2]} {chunks[-1]}"
+        chunks.pop()
+    return chunks
+
+
+def _edge_rate(rate: float) -> str | None:
+    clamped = max(0.5, min(2.0, float(rate)))
+    if abs(clamped - 1.0) <= 0.02:
+        return None
+    pct = round((clamped - 1.0) * 100)
+    return f"{pct:+d}%"
+
+
+def _synthesize_edge_tts(text: str, voice: str = "en-US-GuyNeural", rate: float = 1.0) -> bytes:
     """Free Microsoft Edge TTS — no key needed, 400+ voices."""
     import asyncio
     import tempfile
 
+    rate_arg = _edge_rate(rate)
+
     async def _gen() -> bytes:
         import edge_tts
-        comm = edge_tts.Communicate(text, voice or "en-US-GuyNeural")
+
+        kwargs = {"rate": rate_arg} if rate_arg else {}
+        comm = edge_tts.Communicate(text, voice or "en-US-GuyNeural", **kwargs)
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f:
             tmp = f.name
         await comm.save(tmp)
@@ -337,8 +396,41 @@ def _synthesize_piper(text: str, model: str = "en_US-lessac-medium") -> bytes:
         raise RuntimeError(f"piper failed: {exc}")
 
 
+def _synthesize_omnivoice(text: str, voice: str = "", rate: float = 1.0) -> bytes:
+    """Synthesize speech using local CUDA OmniVoice isolated subprocess when resources permit."""
+    from .resources import (
+        HardwareMonitor,
+        ModelLifecycleManager,
+        ProfileEngine,
+        WorkloadScheduler,
+        omnivoice_bridge,
+    )
+    from .tools import context as tool_context
+
+    hub = getattr(tool_context, "_hub", None)
+    rm = getattr(hub, "rm", None) if hub is not None else None
+    if rm is not None:
+        snap = rm.sample_hardware()
+        sched = rm.scheduler
+        lifecycle = rm.lifecycle
+    else:
+        mon = HardwareMonitor()
+        snap = mon.sample()
+        sched = WorkloadScheduler(ProfileEngine())
+        sched.update(snap)
+        lifecycle = ModelLifecycleManager()
+    return omnivoice_bridge.synthesize_wav(
+        text,
+        voice=voice,
+        rate=rate,
+        scheduler=sched,
+        snapshot=snap,
+        lifecycle=lifecycle,
+    )
+
+
 def _synthesize_one(text: str, engine_id: str, settings: dict[str, Any], model: str = "", voice: str = "",
-                    client: Any = None) -> bytes:
+                    client: Any = None, *, rate: float = 1.0) -> bytes:
     """Synthesize with a single engine. Raises on failure."""
     found = _engine(TTS_ENGINES, engine_id, settings)
     if found is None or found[0].kind in ("unavailable",):
@@ -346,7 +438,9 @@ def _synthesize_one(text: str, engine_id: str, settings: dict[str, Any], model: 
     engine, base = found
 
     if engine.kind == "edge_tts":
-        return _synthesize_edge_tts(text, voice or engine.voice)
+        return _synthesize_edge_tts(text, voice or engine.voice, rate=rate)
+    if engine.kind == "omnivoice":
+        return _synthesize_omnivoice(text, voice=voice or engine.voice, rate=rate)
     if engine.kind == "piper":
         return _synthesize_piper(text, model or engine.model)
     if engine.kind == "local":
@@ -360,9 +454,15 @@ def _synthesize_one(text: str, engine_id: str, settings: dict[str, Any], model: 
     try:
         if engine.kind == "openai":
             headers = {"Authorization": f"Bearer {key}"} if key else {}
-            r = _check(http.post(base.rstrip("/") + "/audio/speech", headers=headers,
-                                 json={"model": model, "voice": voice or "alloy", "input": text,
-                                       "response_format": "wav"}), "speech")
+            body: dict[str, Any] = {
+                "model": model,
+                "voice": voice or "alloy",
+                "input": text,
+                "response_format": "wav",
+            }
+            if abs(float(rate) - 1.0) > 0.02:
+                body["speed"] = max(0.25, min(4.0, float(rate)))
+            r = _check(http.post(base.rstrip("/") + "/audio/speech", headers=headers, json=body), "speech")
             return bytes(r.content)
         if engine.kind == "deepgram":
             if not key:
@@ -385,7 +485,7 @@ def _synthesize_one(text: str, engine_id: str, settings: dict[str, Any], model: 
 
 
 def synthesize(text: str, engine_id: str, settings: dict[str, Any], model: str = "", voice: str = "",
-               client: Any = None) -> bytes:
+               client: Any = None, *, rate: float = 1.0) -> bytes:
     """Synthesize with automatic fallback through the chain."""
     errors = []
     engines_to_try = [engine_id] + [e for e in TTS_FALLBACK_ORDER if e != engine_id]
@@ -395,11 +495,18 @@ def synthesize(text: str, engine_id: str, settings: dict[str, Any], model: str =
         found = _engine(TTS_ENGINES, eid, settings)
         if found is None or found[0].kind in ("unavailable",):
             continue
-        if found[0].kind not in ("local", "edge_tts", "piper") and settings.get("privacy_mode") == "local":
+        if found[0].kind not in ("local", "edge_tts", "piper", "omnivoice") and settings.get("privacy_mode") == "local":
             continue
         try:
-            result = _synthesize_one(text, eid, settings, model if eid == engine_id else "",
-                                     voice if eid == engine_id else "", client)
+            result = _synthesize_one(
+                text,
+                eid,
+                settings,
+                model if eid == engine_id else "",
+                voice if eid == engine_id else "",
+                client,
+                rate=rate,
+            )
             if result:
                 if eid != engine_id:
                     log.info("TTS fallback: %s → %s succeeded", engine_id, eid)
@@ -413,28 +520,35 @@ def synthesize(text: str, engine_id: str, settings: dict[str, Any], model: str =
 _play_lock = threading.Lock()
 
 
-def play(wav: bytes) -> None:
+def play(wav: bytes, *, abort_event: threading.Event | None = None) -> None:
     """Play a WAV through the default output and wait for it to finish."""
     from . import host
 
     with _play_lock:
-        host.play_wav(wav)
+        host.play_wav(wav, abort_event=abort_event)
 
 
-def say(text: str, settings: dict[str, Any], fallback: Any) -> None:
+def say(text: str, settings: dict[str, Any], fallback: Any, *, rate: float | None = None) -> None:
     """Speak with the chosen engine without blocking; any failure falls back to the system voice."""
     voice_cfg = settings.get("voice") or {}
     engine_id = str(voice_cfg.get("tts_engine") or "system")
+    effective_rate = float(rate if rate is not None else voice_cfg.get("tts_rate", 1.0) or 1.0)
     if engine_id == "system" or not text.strip():
         fallback()
         return
 
     def run() -> None:
         try:
-            play(synthesize(text[:900], engine_id, settings, str(voice_cfg.get("tts_cloud_model") or ""),
-                            str(voice_cfg.get("tts_cloud_voice") or "")))
+            play(synthesize(
+                text[:900],
+                engine_id,
+                settings,
+                str(voice_cfg.get("tts_cloud_model") or ""),
+                str(voice_cfg.get("tts_cloud_voice") or ""),
+                rate=effective_rate,
+            ))
         except Exception as exc:  # noqa: BLE001 - never leave the user without an answer
-            log.warning("cloud voice failed, using the Windows voice: %s", secrets.redact(str(exc))[:200])
+            log.warning("cloud voice failed, using the system voice: %s", secrets.redact(str(exc))[:200])
             fallback()
 
     threading.Thread(target=run, name="jarvis-cloud-voice", daemon=True).start()

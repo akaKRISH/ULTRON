@@ -61,6 +61,13 @@ CREATE TABLE IF NOT EXISTS review_queue (
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS memory_vectors (
+    memory_id TEXT PRIMARY KEY REFERENCES memories(id) ON DELETE CASCADE,
+    dim INTEGER NOT NULL,
+    vec BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 
@@ -71,8 +78,9 @@ def _now() -> str:
 class MemoryStore:
     """Thread-safe long-term memory backed by the same SQLite database or a separate one."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, embed_fn: Any = None) -> None:
         self._lock = threading.Lock()
+        self._embed_fn = embed_fn
         self._db = sqlite3.connect(str(db_path), check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
@@ -83,6 +91,9 @@ class MemoryStore:
     def close(self) -> None:
         with self._lock:
             self._db.close()
+
+    def set_embed_fn(self, embed_fn: Any) -> None:
+        self._embed_fn = embed_fn
 
     def remember(self, content: str, type_: str = "fact", tags: list[str] | None = None,
                  source: str = "user", importance: float = 0.5, review: bool = False) -> str:
@@ -98,13 +109,56 @@ class MemoryStore:
             if review:
                 self._db.execute("INSERT INTO review_queue(id, memory_id, status, created_at) VALUES(?,?,?,?)",
                                  (uuid.uuid4().hex[:16], mid, "pending", ts))
+        if self._embed_fn and content.strip():
+            try:
+                vec = self._embed_fn(content)
+                if vec:
+                    from .resources.embeddings import pack_vector
+
+                    with self._lock:
+                        self._db.execute(
+                            "INSERT INTO memory_vectors(memory_id, dim, vec, updated_at) VALUES(?,?,?,?) "
+                            "ON CONFLICT(memory_id) DO UPDATE SET dim=excluded.dim, vec=excluded.vec, updated_at=excluded.updated_at",
+                            (mid, len(vec), pack_vector(vec), ts),
+                        )
+            except Exception:
+                log.debug("memory embedding failed", exc_info=True)
         return mid
 
     def forget(self, memory_id: str) -> bool:
         with self._lock:
+            self._db.execute("DELETE FROM memory_vectors WHERE memory_id = ?", (memory_id,))
             cur = self._db.execute("DELETE FROM memories WHERE id = ?", (memory_id,))
             self._db.execute("DELETE FROM review_queue WHERE memory_id = ?", (memory_id,))
         return cur.rowcount > 0
+
+    def _semantic_ids(self, query: str, type_: str | None, limit: int) -> list[str]:
+        if not self._embed_fn or not query.strip():
+            return []
+        try:
+            q_vec = self._embed_fn(query)
+        except Exception:
+            return []
+        if not q_vec:
+            return []
+        from .resources.embeddings import cosine_similarity, unpack_vector
+
+        with self._lock:
+            if type_:
+                vrows = self._db.execute(
+                    "SELECT v.memory_id, v.vec FROM memory_vectors v "
+                    "JOIN memories m ON m.id = v.memory_id WHERE m.type = ?",
+                    (type_,),
+                ).fetchall()
+            else:
+                vrows = self._db.execute("SELECT memory_id, vec FROM memory_vectors").fetchall()
+        scored = [
+            (cosine_similarity(q_vec, unpack_vector(r["vec"])), str(r["memory_id"]))
+            for r in vrows
+        ]
+        scored = [pair for pair in scored if pair[0] > 0.15]
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [mid for _, mid in scored[:limit]]
 
     def search(self, query: str, type_: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
         limit = max(1, min(limit, 100))
@@ -117,22 +171,41 @@ class MemoryStore:
             parts.append("m.type = ?")
             params.append(type_)
         where = " AND ".join(parts) if parts else "1=1"
+        fetch_n = max(limit * 3, 20)
         sql = (f"SELECT m.* FROM memories m "
                f"JOIN memories_fts f ON f.rowid = m.rowid "
                f"WHERE {where} ORDER BY m.importance DESC, m.updated_at DESC LIMIT ?")
-        params.append(limit)
         with self._lock:
             try:
-                rows = self._db.execute(sql, params).fetchall()
+                fts_rows = self._db.execute(sql, [*params, fetch_n]).fetchall()
             except sqlite3.OperationalError:
-                rows = self._db.execute(
+                fts_rows = self._db.execute(
                     "SELECT * FROM memories WHERE type = ? ORDER BY updated_at DESC LIMIT ?",
-                    (type_ or "fact", limit),
+                    (type_ or "fact", fetch_n),
                 ).fetchall()
+        lexical = {str(r["id"]): dict(r) for r in fts_rows}
+        sem_ids = self._semantic_ids(query, type_, fetch_n)
+        if sem_ids:
+            from .resources.embeddings import rrf_fuse
+
+            fused_ids = rrf_fuse(list(lexical), sem_ids, limit=limit)
+            missing = [mid for mid in fused_ids if mid not in lexical]
+            if missing:
+                qmarks = ",".join("?" for _ in missing)
+                with self._lock:
+                    extra = self._db.execute(
+                        f"SELECT * FROM memories WHERE id IN ({qmarks})",
+                        missing,
+                    ).fetchall()
+                for er in extra:
+                    lexical[str(er["id"])] = dict(er)
+            rows = [lexical[mid] for mid in fused_ids if mid in lexical]
+        else:
+            rows = list(lexical.values())[:limit]
         for row in rows:
             with self._lock:
                 self._db.execute("UPDATE memories SET access_count = access_count + 1 WHERE id = ?", (row["id"],))
-        return [dict(r) for r in rows]
+        return rows
 
     def recall(self, type_: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
         if type_:

@@ -288,14 +288,20 @@ class TaskRunner:
     def __init__(
         self, engine: BackgroundTaskEngine, max_concurrent: int = 3,
         on_update: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None,
+        workload_scheduler: Any = None,
     ) -> None:
         self.engine = engine
+        self._base_max_concurrent = max_concurrent
         self._sem = asyncio.Semaphore(max_concurrent)
         self._on_update = on_update
+        self._workload_scheduler = workload_scheduler
         self._running: dict[str, asyncio.Task[None]] = {}
         self._runners: dict[str, RunnerFn] = {}
         self._default_runner: RunnerFn | None = None
         self._active = False
+
+    def set_workload_scheduler(self, workload_scheduler: Any) -> None:
+        self._workload_scheduler = workload_scheduler
 
     def set_runner(self, runner: RunnerFn) -> None:
         self._default_runner = runner
@@ -354,17 +360,33 @@ class TaskRunner:
             if task:
                 await self._on_update(task_id, task)
 
+    async def tick(self) -> int:
+        """Schedule eligible queued tasks while honoring ResourceManager workload budgets."""
+        if self._workload_scheduler is not None:
+            if not self._workload_scheduler.can_run_background("bg_task"):
+                return 0
+            limit = max(0, int(self._workload_scheduler.max_concurrency("bg_task")))
+        else:
+            limit = self._base_max_concurrent
+        if len(self._running) >= limit:
+            return 0
+        goals = None if self._default_runner else tuple(self._runners)
+        queued = await asyncio.to_thread(self.engine.queued_ids, goals)
+        started = 0
+        for tid in queued:
+            if len(self._running) + started >= limit:
+                break
+            if tid not in self._running and await self.submit(tid):
+                started += 1
+        await asyncio.to_thread(self.engine.cleanup)
+        return started
+
     async def run_loop(self) -> None:
         """Periodically check for queued tasks and start them."""
         self._active = True
         while self._active:
             try:
-                goals = None if self._default_runner else tuple(self._runners)
-                queued = await asyncio.to_thread(self.engine.queued_ids, goals)
-                for tid in queued:
-                    if tid not in self._running:
-                        await self.submit(tid)
-                await asyncio.to_thread(self.engine.cleanup)
+                await self.tick()
             except Exception:
                 log.exception("bg task runner loop error")
             await asyncio.sleep(2.0)

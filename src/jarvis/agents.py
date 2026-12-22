@@ -52,11 +52,19 @@ AgentRunner = Callable[[AgentTask, Callable[[str, float], Awaitable[None]]], Awa
 class AgentManager:
     """Manages background sub-agents."""
 
-    def __init__(self, on_update: Callable[[], Awaitable[None]] | None = None) -> None:
+    def __init__(
+        self,
+        on_update: Callable[[], Awaitable[None]] | None = None,
+        workload_scheduler: Any = None,
+    ) -> None:
         self._tasks: dict[str, AgentTask] = {}
         self._asyncio_tasks: dict[str, asyncio.Task[None]] = {}
         self._runners: dict[str, AgentRunner] = {}
         self._on_update = on_update
+        self._workload_scheduler = workload_scheduler
+
+    def set_workload_scheduler(self, workload_scheduler: Any) -> None:
+        self._workload_scheduler = workload_scheduler
 
     def register_runner(self, name: str, runner: AgentRunner) -> None:
         self._runners[name] = runner
@@ -70,6 +78,9 @@ class AgentManager:
     async def start(self, task_id: str, runner: AgentRunner | None = None) -> bool:
         task = self._tasks.get(task_id)
         if not task or task.status == "running":
+            return False
+        if self._workload_scheduler is not None and not self._workload_scheduler.can_run_background("agent"):
+            task.status = "paused"
             return False
         task.status = "running"
         task.started_at = _now()

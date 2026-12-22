@@ -50,7 +50,10 @@ def test_sign_in_command_starts_hidden_and_without_a_console():
 
 @pytest.mark.skipif(not tray.AVAILABLE, reason="the notification area is Windows only")
 def test_sign_in_entry_round_trip(monkeypatch):
-    monkeypatch.setattr(tray, "_RUN_NAME", "JarvisTestEntry")  # never touch the user's real entry
+    from jarvis import startup
+
+    monkeypatch.setattr(startup, "TASK_NAME", "JarvisTestEntry")  # never touch the user's real entry
+    tray.set_start_at_login(False)
     try:
         assert not tray.starts_at_login()
         tray.set_start_at_login(True)
@@ -58,16 +61,6 @@ def test_sign_in_entry_round_trip(monkeypatch):
         tray.set_start_at_login(False)
         assert not tray.starts_at_login()
         tray.set_start_at_login(False)  # removing twice is not an error
-        monkeypatch.setattr(tray, "_RUN_KEY", r"Software\JarvisTest\MissingKey")  # a new account has no list yet
-        try:
-            tray.set_start_at_login(True)
-            assert tray.starts_at_login()
-            tray.set_start_at_login(False)
-        finally:
-            import winreg
-
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\JarvisTest\MissingKey")
-            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, r"Software\JarvisTest")
     finally:
         tray.set_start_at_login(False)
 

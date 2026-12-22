@@ -17,6 +17,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -125,15 +126,83 @@ def clipboard_change_count() -> int | None:
         return None
 
 
-def play_wav(wav: bytes) -> None:
+_AUDIO_LOCK = threading.Lock()
+_ACTIVE_AUDIO_PROCS: set[subprocess.Popen[Any]] = set()
+
+
+def _run_cancellable(argv: list[str], *, text_in: str | None = None, timeout: float = 180,
+                     abort_event: Any = None) -> subprocess.CompletedProcess[str] | None:
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE if text_in is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_env(),
+        )
+    except FileNotFoundError as exc:
+        raise ToolError(f"{Path(argv[0]).name} is not available on this Mac.") from exc
+    with _AUDIO_LOCK:
+        _ACTIVE_AUDIO_PROCS.add(proc)
+    try:
+        if text_in is not None and proc.stdin is not None:
+            proc.stdin.write(text_in)
+            proc.stdin.close()
+        deadline = time.monotonic() + timeout
+        while proc.poll() is None:
+            if abort_event is not None and abort_event.is_set():
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                return None
+            if time.monotonic() >= deadline:
+                proc.kill()
+                raise ToolError(f"{Path(argv[0]).name} did not answer within {int(timeout)} s.")
+            time.sleep(0.025)
+        out = proc.stdout.read() if proc.stdout else ""
+        err = proc.stderr.read() if proc.stderr else ""
+        return subprocess.CompletedProcess(argv, proc.returncode, out, err)
+    finally:
+        with _AUDIO_LOCK:
+            _ACTIVE_AUDIO_PROCS.discard(proc)
+
+
+def play_wav(wav: bytes, abort_event: Any = None) -> None:
+    if abort_event is None:
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
+            tmp.write(wav)
+            path = tmp.name
+        try:
+            _run(["/usr/bin/afplay", path], timeout=180)
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+        return
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
         tmp.write(wav)
         path = tmp.name
     try:
-        _run(["/usr/bin/afplay", path], timeout=180)
+        _run_cancellable(["/usr/bin/afplay", path], timeout=180, abort_event=abort_event)
     finally:
         try:
             os.unlink(path)
+        except OSError:
+            pass
+
+
+def stop_playback() -> None:
+    with _AUDIO_LOCK:
+        procs = list(_ACTIVE_AUDIO_PROCS)
+    for proc in procs:
+        try:
+            proc.terminate()
         except OSError:
             pass
 
@@ -159,8 +228,17 @@ def list_voices() -> list[dict[str, str]]:
     return sorted(voices.values(), key=lambda v: (v["gender"] != "male", v["name"]))
 
 
-def speak(text: str, voice: str = "") -> None:
-    _run(["/usr/bin/say", *(["-v", voice] if voice else [])], text_in=text, timeout=120)
+def speak(text: str, voice: str = "", rate: float = 1.0, abort_event: Any = None) -> None:
+    argv = ["/usr/bin/say"]
+    if voice:
+        argv.extend(["-v", voice])
+    clamped = max(0.5, min(2.0, float(rate)))
+    if abs(clamped - 1.0) > 0.02:
+        argv.extend(["-r", str(max(80, min(360, round(175 * clamped))))])
+    if abort_event is None:
+        _run(argv, text_in=text, timeout=120)
+        return
+    _run_cancellable(argv, text_in=text, timeout=120, abort_event=abort_event)
 
 
 # -- session ----------------------------------------------------------------------------------------

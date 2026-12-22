@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
-  AlertTriangle, Ban, Check, ChevronRight, CircleSlash, CornerDownLeft, Loader2, Plus, ShieldAlert, Square, X,
+  AlertTriangle, Ban, Check, ChevronRight, CircleSlash, CornerDownLeft, Loader2, Mic, MicOff, Plus, ShieldAlert, Square, VolumeX, X,
 } from 'lucide-react';
 import { Core } from './Core';
 import { classifyInput } from './dictation';
@@ -142,6 +142,7 @@ function CommandBar({ draft, setDraft, onListening }: { draft: string; setDraft:
   const busy = useHud((s) => s.busy);
   const focusTick = useHud((s) => s.focusTick);
   const voice = useHud((s) => s.settings?.voice);
+  const voiceSession = useHud((s) => s.voice);
   const ready = useHud((s) => s.providers.some((p) => p.state === 'ok'));
   const ref = useRef<HTMLTextAreaElement>(null);
   const lastSent = useRef('');
@@ -151,11 +152,16 @@ function CommandBar({ draft, setDraft, onListening }: { draft: string; setDraft:
 
   const disarm = useCallback(() => { window.clearTimeout(armTimer.current); setArmed(false); }, []);
 
+  const stopSpeaking = useCallback(() => {
+    if (typeof window !== 'undefined') window.speechSynthesis?.cancel();
+    send({ type: 'voice.stop_speaking' });
+  }, []);
+
   const submit = useCallback((text: string) => {
     const clean = text.trim();
     disarm();
     if (!clean || !online || busy) return;
-    window.speechSynthesis?.cancel(); // barge-in (FR-V4)
+    if (typeof window !== 'undefined') window.speechSynthesis?.cancel(); // barge-in (FR-V4)
     if (send({ type: 'user.message', text: clean })) { lastSent.current = clean; setDraft(''); }
   }, [busy, disarm, online, setDraft]);
 
@@ -205,6 +211,22 @@ function CommandBar({ draft, setDraft, onListening }: { draft: string; setDraft:
           else if (e.key === 'ArrowUp' && !draft && lastSent.current) { e.preventDefault(); setDraft(lastSent.current); }
         }} />
       {armed && <span className="command__armed" role="status">Sending… <kbd>Esc</kbd> to hold</span>}
+      {voiceSession.stage === 'speaking' && (
+        <button className="btn btn--icon btn--danger" type="button" onClick={stopSpeaking} aria-label="Stop speaking" title="Stop speaking">
+          <VolumeX size={16} aria-hidden="true" />
+        </button>
+      )}
+      <button
+        className={`btn btn--icon${voiceSession.active || voiceSession.ptt ? ' btn--ptt' : ''}`}
+        type="button"
+        disabled={!online}
+        aria-pressed={voiceSession.active || voiceSession.ptt}
+        onClick={() => send({ type: 'voice.ptt', action: 'toggle' })}
+        aria-label={voiceSession.active || voiceSession.ptt ? 'Release push-to-talk' : 'Start push-to-talk'}
+        title={voiceSession.active || voiceSession.ptt ? 'Click to finish speaking' : 'Push-to-talk'}
+      >
+        {voiceSession.active || voiceSession.ptt ? <MicOff size={16} aria-hidden="true" /> : <Mic size={16} aria-hidden="true" />}
+      </button>
       {busy ? (
         <button className="btn btn--icon btn--danger" onClick={() => send({ type: 'run.cancel' })} aria-label="Cancel current run" title="Cancel (Ctrl+.)">
           <Square size={16} aria-hidden="true" />
@@ -344,7 +366,8 @@ export function Console() {
   const hasHistory = useHud((s) => s.transcript.length > 0);
   const busy = useHud((s) => s.busy);
   const net = useHud((s) => s.telemetry);
-  const hearing = useHud((s) => s.voice.active);
+  const voiceState = useHud((s) => s.voice);
+  const hearing = voiceState.active;
   return (
     <div className="console">
       <aside className="col col--left" aria-label="System">
@@ -355,8 +378,13 @@ export function Console() {
 
       <main className={`stage${hasHistory ? ' stage--talking' : ''}${hearing ? ' stage--hearing' : ''}`} aria-label="Console">
         <div className="stage__top">
-          <Core listening={listening} compact={hasHistory} />
+          <Core listening={listening || hearing || voiceState.stage === 'speaking'} compact={hasHistory} />
           {hearing ? <VoiceOverlay /> : <LinkCard compact={hasHistory} />}
+          {!hearing && (voiceState.stage === 'speaking' || voiceState.stage === 'processing' || voiceState.stage === 'error') && (
+            <span className={`voice__pill voice__pill--${voiceState.stage}`} role="status">
+              {voiceState.stage === 'speaking' ? 'Speaking…' : voiceState.stage === 'processing' ? 'Voice processing…' : voiceState.error || 'Voice error'}
+            </span>
+          )}
           <button className="btn btn--ghost stage__new" disabled={!hasHistory || busy} onClick={() => send({ type: 'conversation.new' })}>
             <Plus size={14} aria-hidden="true" /> New
           </button>

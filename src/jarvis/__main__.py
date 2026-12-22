@@ -18,9 +18,9 @@ from . import __version__, tray
 from .config import DB_PATH, HOST, LOG_PATH, PORT, ensure_dirs
 from .gateway import Hub, create_app
 from .hotkeys import HotkeyThread
-from .store import Store
 from .protocol import msg
 from .secrets import redact
+from .store import Store
 
 
 class _RedactFilter(logging.Filter):
@@ -56,11 +56,31 @@ def main() -> None:
     parser.add_argument("--doctor", action="store_true",
                         help="check what works on this computer and print a report, then exit")
     parser.add_argument("--json", action="store_true", help="with --doctor: print the report as JSON")
+    parser.add_argument("--install-startup", action="store_true",
+                        help="register JARVIS to start automatically at Windows user logon (20s delay)")
+    parser.add_argument("--remove-startup", action="store_true",
+                        help="remove JARVIS automatic Windows startup task")
     args = parser.parse_args()
+    if args.install_startup or args.remove_startup:
+        import json as _json
+
+        from . import startup
+
+        try:
+            status = startup.install_startup() if args.install_startup else startup.remove_startup()
+            print(_json.dumps(status, indent=2), flush=True)
+            sys.exit(0)
+        except OSError as exc:
+            print(f"Startup configuration failed: {exc}", file=sys.stderr, flush=True)
+            sys.exit(1)
     if args.doctor:
         from . import doctor
 
         sys.exit(doctor.main(as_json=args.json))
+    if args.background and tray.is_running_copy():
+        _setup_logging(args.verbose)
+        logging.getLogger("jarvis").info("Jarvis is already running; skipping duplicate background launch")
+        return
     if not args.no_window and tray.summon_running_copy():
         return  # Jarvis is already running, perhaps hidden: its window has been asked to come forward
     _setup_logging(args.verbose)

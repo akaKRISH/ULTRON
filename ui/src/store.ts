@@ -1,9 +1,9 @@
 import { create } from 'zustand';
 import type {
-  AgentState, ApprovalRequest, AuditItem, CalibrationItem, Fault, Integrations, ProviderStatus, Recovery, RunPage, ServerMessage, Settings, Telemetry, Tier, ToolStatus, VoiceTraining,
+  AgentState, ApprovalRequest, AuditItem, CalibrationItem, Fault, Integrations, ProviderStatus, Recovery, ResourcesSnapshot, RunPage, ServerMessage, Settings, Telemetry, Tier, ToolStatus, VoiceTraining,
 } from './protocol';
 
-export type View = 'console' | 'audit' | 'repair' | 'settings' | 'runs';
+export type View = 'console' | 'audit' | 'repair' | 'settings' | 'runs' | 'resources';
 export type Conn = 'connecting' | 'online' | 'offline' | 'rejected';
 
 export type TranscriptItem =
@@ -60,6 +60,7 @@ export interface HudState {
   activity: ToolRow[];
   approvals: ApprovalRequest[];
   runs: RunPage | null;
+  resources: ResourcesSnapshot | null;
   telemetry: Telemetry | null;
   series: { cpu: number[]; ram: number[]; gpu: number[]; down: number[]; up: number[] };
   audit: { items: AuditItem[]; hasMore: boolean; loading: boolean; loaded: boolean };
@@ -74,7 +75,17 @@ export interface HudState {
   selfheal: { faults: Fault[]; repairs: Recovery[] };
   training: VoiceTraining | null;
   // A spoken request in progress: Jarvis heard its name and is listening until the user finishes.
-  voice: { active: boolean; text: string; level: number; levels: number[]; startedAt: number; windowS: number };
+  voice: {
+    active: boolean;
+    stage: 'idle' | 'wake' | 'listening' | 'processing' | 'speaking' | 'error';
+    ptt: boolean;
+    error: string;
+    text: string;
+    level: number;
+    levels: number[];
+    startedAt: number;
+    windowS: number;
+  };
   voiceCommand: { id: number; text: string } | null; // spoken after the wake word; the command bar sends it
   setView: (v: View) => void;
   setConn: (c: Conn, attempt?: number) => void;
@@ -114,6 +125,10 @@ export function reduce(s: HudState, m: ServerMessage): Partial<HudState> {
         result: m.poll ? s.runs?.result ?? null : m.result,
         error: m.error ?? (m.poll ? s.runs?.error ?? null : null),
       } };
+    case 'resources': {
+      const { type: _t, ...snapshot } = m;
+      return { resources: snapshot };
+    }
     case 'ready':
       return {
         version: m.version, hasWindow: m.has_window, canBackground: !!m.can_background, hotkeys: m.hotkeys, agent: m.state, busy: m.busy,
@@ -233,22 +248,47 @@ export function reduce(s: HudState, m: ServerMessage): Partial<HudState> {
     case 'settings':
       return { settings: m.settings };
     case 'voice.session':
+      if (m.state === 'wake') {
+        return {
+          view: 'console',
+          voice: {
+            ...s.voice, active: true, stage: 'wake', ptt: m.ptt ?? s.voice.ptt, error: '',
+            startedAt: Date.now(), windowS: m.window_s ?? s.voice.windowS,
+          },
+        };
+      }
       if (m.state === 'listening') {
         const opening = !s.voice.active;
         return {
           view: 'console',
-          voice: { ...s.voice, active: true, text: opening ? m.text : (m.text || s.voice.text),
-            startedAt: opening ? Date.now() : s.voice.startedAt, windowS: m.window_s ?? s.voice.windowS },
+          voice: {
+            ...s.voice, active: true, stage: 'listening', ptt: m.ptt ?? s.voice.ptt, error: '',
+            text: opening ? m.text : (m.text || s.voice.text),
+            startedAt: opening ? Date.now() : s.voice.startedAt, windowS: m.window_s ?? s.voice.windowS,
+          },
+        };
+      }
+      if (m.state === 'processing' || m.state === 'speaking') {
+        return {
+          voice: { ...s.voice, active: false, stage: m.state, ptt: false, error: '', level: 0, levels: [] },
+        };
+      }
+      if (m.state === 'error') {
+        const err = m.error ?? (m.text || 'Audio device error');
+        return {
+          voice: { ...s.voice, active: false, stage: 'error', ptt: false, error: err, text: '', level: 0, levels: [] },
+          events: log(s, 'error', `voice · ${err.slice(0, 60)}`),
         };
       }
       if (m.state === 'final') {
+        const text = m.text.trim();
         return {
-          voice: { ...s.voice, active: false, text: '', level: 0, levels: [] },
-          voiceCommand: { id: (s.voiceCommand?.id ?? 0) + 1, text: m.text },
-          events: log(s, 'ok', 'spoken request received'),
+          voice: { ...s.voice, active: false, stage: 'idle', ptt: false, text: '', level: 0, levels: [] },
+          voiceCommand: !m.submitted && text ? { id: (s.voiceCommand?.id ?? 0) + 1, text: m.text } : s.voiceCommand,
+          events: text ? log(s, 'ok', 'spoken request received') : s.events,
         };
       }
-      return { voice: { ...s.voice, active: false, text: '', level: 0, levels: [] } };
+      return { voice: { ...s.voice, active: false, stage: 'idle', ptt: false, error: '', text: '', level: 0, levels: [] } };
     case 'voice.level':
       return s.voice.active ? { voice: { ...s.voice, level: m.level, levels: [...s.voice.levels.slice(-39), m.level] } } : {};
     case 'voice.training': {
@@ -308,7 +348,7 @@ export const initialState = {
   conn: 'connecting' as Conn, attempt: 0, version: '', hasWindow: false, canBackground: false,
   hotkeys: { summon: 'Ctrl+Alt+J', kill: 'Ctrl+Alt+Backspace' },
   view: 'console' as View, agent: 'idle' as AgentState, agentDetail: '', busy: false, settings: null, providers: [],
-  transcript: [], activity: [], approvals: [], telemetry: null, runs: null,
+  transcript: [], activity: [], approvals: [], telemetry: null, runs: null, resources: null,
   series: { cpu: [], ram: [], gpu: [], down: [], up: [] },
   audit: { items: [], hasMore: false, loading: false, loaded: false }, focusTick: 0, lastSpoken: null, pulse: 0,
   events: [] as StreamEvent[],
@@ -319,7 +359,7 @@ export const initialState = {
   calibration: { state: 'idle' as const, items: [] as CalibrationItem[] },
   selfheal: { faults: [] as Fault[], repairs: [] as Recovery[] },
   training: null,
-  voice: { active: false, text: '', level: 0, levels: [] as number[], startedAt: 0, windowS: 10 },
+  voice: { active: false, stage: 'idle' as const, ptt: false, error: '', text: '', level: 0, levels: [] as number[], startedAt: 0, windowS: 10 },
 };
 
 export const useHud = create<HudState>((set) => ({

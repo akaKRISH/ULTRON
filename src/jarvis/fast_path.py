@@ -27,9 +27,9 @@ def _p(pattern: str, tool: str, args: dict[str, Any] | None, spoken: str) -> Non
 # Volume
 _p(r"^(?:set\s+)?volume\s+(?:to\s+)?(\d{1,3})(?:\s*%)?$", "volume_set",
    None, "Setting volume to {0}%.")
-_p(r"^(?:turn\s+)?(?:volume\s+)?(?:up|louder)(?:\s+(\d{1,3}))?$", "volume_set",
+_p(r"^(?:turn\s+)?(?:volume\s+)?(up|louder)(?:\s+(\d{1,3}))?$", "volume_set",
    None, "Turning volume up.")
-_p(r"^(?:turn\s+)?(?:volume\s+)?(?:down|quieter|softer)(?:\s+(\d{1,3}))?$", "volume_set",
+_p(r"^(?:turn\s+)?(?:volume\s+)?(down|quieter|softer)(?:\s+(\d{1,3}))?$", "volume_set",
    None, "Turning volume down.")
 _p(r"^mute$", "volume_set", {"mute": True}, "Muted.")
 _p(r"^unmute$", "volume_set", {"mute": False}, "Unmuted.")
@@ -45,18 +45,14 @@ _p(r"^stop\s+(?:music|playback|playing)$", "media_control", {"action": "stop"}, 
 _p(r"^(?:what(?:'s| is) the )?weather(?:\s+report)?$", "weather_get", {}, "Checking the weather.")
 _p(r"^weather\s+(?:in|for|at)\s+(.+)$", "weather_get", None, "Checking weather for {0}.")
 
-# Time
-_p(r"^what(?:'s| is) the time\??$", "shell_run", {"command": "Get-Date -Format 'hh:mm:ss tt'"}, "Checking the time.")
-_p(r"^what time is it\??$", "shell_run", {"command": "Get-Date -Format 'hh:mm:ss tt'"}, "Checking the time.")
-
 # System
-_p(r"^(?:lock|lock\s+(?:the\s+)?(?:pc|computer|screen))$", "system_lock", {}, "Locking the screen.")
-_p(r"^(?:sleep|go\s+to\s+sleep|sleep\s+(?:the\s+)?(?:pc|computer))$", "system_sleep", {},
+_p(r"^(?:lock|lock\s+(?:the\s+)?(?:pc|computer|screen))$", "power_lock", {}, "Locking the screen.")
+_p(r"^(?:sleep|go\s+to\s+sleep|sleep\s+(?:the\s+)?(?:pc|computer))$", "power_action", {"action": "sleep"},
    "Putting the computer to sleep.")
 
-# Apps
-_p(r"^open\s+(.+)$", "app_launch", None, "Opening {0}.")
-_p(r"^(?:launch|start|run)\s+(.+)$", "app_launch", None, "Launching {0}.")
+# Apps & windows
+_p(r"^open\s+(.+)$", "apps_open", None, "Opening {0}.")
+_p(r"^(?:launch|start|run)\s+(.+)$", "apps_open", None, "Launching {0}.")
 _p(r"^close\s+(.+)$", "window_close", None, "Closing {0}.")
 
 # Screenshot
@@ -78,21 +74,27 @@ def _build_args(pattern_args: dict[str, Any] | None, tool: str, groups: tuple[st
         return dict(pattern_args)
 
     if tool == "volume_set":
-        if groups and groups[0]:
-            val = int(groups[0])
-            return {"percent": min(val, 100)}
         if pattern_args and "mute" in pattern_args:
             return dict(pattern_args)
-        return {"change": 10} if "up" in str(groups) else {"change": -10}
+        if len(groups) == 2:
+            direction, amount = groups
+            delta = int(amount) if amount else 10
+            delta = max(1, min(delta, 100))
+            sign = 1 if direction.lower() in ("up", "louder") else -1
+            return {"change": sign * delta}
+        if groups and groups[0]:
+            val = int(groups[0])
+            return {"percent": max(0, min(val, 100))}
+        return {"change": 10}
 
     if tool == "weather_get" and groups and groups[0]:
         return {"location": groups[0].strip()}
 
-    if tool in ("app_launch", "window_close") and groups and groups[0]:
+    if tool in ("apps_open", "window_close") and groups and groups[0]:
         name = groups[0].strip()
-        if tool == "app_launch":
+        if tool == "apps_open":
             return {"name": name}
-        return {"title": name}
+        return {"title_contains": name}
 
     if tool == "timer_set" and groups and groups[0]:
         return {"duration": groups[0].strip(), "label": "Timer"}

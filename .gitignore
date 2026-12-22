@@ -56,3 +56,17 @@ desktop.ini
 stitch_assets/
 stitch_*.zip
 scripts/
+
+# Added before GitHub sync
+!.env.example
+!.env.template
+venv/
+target/
+.next/
+.uv-cache/
+installer/Output/*.exe
+data/stt/
+eclipse-java-*/
+C*AppDataLocalTemp*
+demo-workspace*/
+data/stt/models--Systran--faster-whisper-base.en/snapshots/3d3d5dee26484f91867d81cb899cfcf72b96be6c/model.bin

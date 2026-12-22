@@ -126,7 +126,7 @@ function ProviderCard({ p, chosen }: { p: ProviderStatus; chosen: string | null 
               </button>
             </details>
           )}
-          {p.id === 'lmstudio' && <p className="field__help">Selecting a model that is not loaded makes LM Studio load it. Models above ~4B parameters will not fit this GPU's 4 GB and run slowly on CPU.</p>}
+          {p.id === 'lmstudio' && <p className="field__help">Selecting a model that is not loaded makes LM Studio load it. Models above ~4B parameters exceed this GPU&apos;s 6 GB VRAM and spill onto host RAM.</p>}
         </div>
       )}
     </li>
@@ -135,10 +135,12 @@ function ProviderCard({ p, chosen }: { p: ProviderStatus; chosen: string | null 
 
 function SpeechEngines({ settings }: { settings: SettingsT }) {
   const speech = useHud((s) => s.integrations?.speech);
+  const audio = useHud((s) => s.integrations?.audio_devices);
   const v = settings.voice;
   if (!speech) return null;
   const stt = speech.stt.find((e) => e.id === v.stt_engine);
   const tts = speech.tts.find((e) => e.id === v.tts_engine);
+  const rate = v.tts_rate ?? 1.0;
   const option = (e: { id: string; label: string; ready: boolean; selectable: boolean }) => (
     <option key={e.id} value={e.id} disabled={!e.selectable}>{e.label}{e.selectable && !e.ready ? ' — needs a key' : ''}</option>
   );
@@ -146,6 +148,32 @@ function SpeechEngines({ settings }: { settings: SettingsT }) {
     <section className="card" aria-labelledby="s-speech">
       <h2 id="s-speech">Speech engines</h2>
       <p className="field__help">Your name for Jarvis is always recognised on this computer. These choices apply after that: who writes down your request, and whose voice answers. Cloud engines send that audio or text to the service you pick; “Local only” privacy mode turns them off.</p>
+      {audio && (
+        <>
+          <div className="field field--inline">
+            <label htmlFor="audio-input">Microphone device</label>
+            <select id="audio-input" value={v.input_device ?? ''} onChange={(e) => patch({ voice: { input_device: e.target.value } })}>
+              <option value="">System default microphone</option>
+              {audio.inputs.map((d) => <option key={`${d.index}-${d.name}`} value={d.name}>{d.name}{d.is_default ? ' (default)' : ''}</option>)}
+            </select>
+          </div>
+          <div className="field field--inline">
+            <label htmlFor="audio-output">Speaker output</label>
+            <select id="audio-output" value={v.output_device ?? ''} onChange={(e) => patch({ voice: { output_device: e.target.value } })}>
+              <option value="">System default speaker</option>
+              {audio.outputs.map((d) => <option key={`${d.index}-${d.name}`} value={d.name}>{d.name}{d.is_default ? ' (default)' : ''}</option>)}
+            </select>
+          </div>
+        </>
+      )}
+      <div className="field field--inline">
+        <label htmlFor="tts-rate">Speaking rate</label>
+        <div className="field__row">
+          <input id="tts-rate" type="range" min={0.5} max={2.0} step={0.05} value={rate}
+            onChange={(e) => patch({ voice: { tts_rate: Number(e.target.value) } })} />
+          <span className="mono">{rate.toFixed(2)}×</span>
+        </div>
+      </div>
       <div className="field field--inline">
         <label htmlFor="stt-engine">Understand my request with</label>
         <select id="stt-engine" value={v.stt_engine} onChange={(e) => patch({ voice: { stt_engine: e.target.value, stt_cloud_model: '' } })}>{speech.stt.map(option)}</select>
@@ -434,6 +462,7 @@ export function SettingsView() {
   const hotkeys = useHud((s) => s.hotkeys);
   const version = useHud((s) => s.version);
   const canBackground = useHud((s) => s.canBackground);
+  const integrations = useHud((s) => s.integrations);
   const [tab, setTab] = useState<Tab>(initialTab);
   if (!settings) return <div className="view"><p className="muted">Loading settings…</p></div>;
   const order = settings.routing.order;
@@ -565,24 +594,78 @@ export function SettingsView() {
             onChange={(e) => { const n = Number(e.target.value); if (Number.isInteger(n) && n >= 400 && n <= 5000) patch({ voice: { quiet_ms: n } }); }} />
         </div>
         <label className="check">
-          <input type="checkbox" checked={settings.voice.speak} disabled={!voices} onChange={(e) => patch({ voice: { speak: e.target.checked } })} />
-          <span><strong>Speak replies</strong><small>{voices ? `Uses the ${OS_NAME} voices installed on this machine. Any new input stops speech.` : 'No speech voices are available in this window.'}</small></span>
+          <input type="checkbox" checked={settings.voice.speak} onChange={(e) => patch({ voice: { speak: e.target.checked } })} />
+          <span><strong>Speak replies</strong><small>Backend streams replies through the selected speech engine and speaker device.</small></span>
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={settings.voice.barge_in ?? true} onChange={(e) => patch({ voice: { barge_in: e.target.checked } })} />
+          <span><strong>Allow barge-in interruptions</strong><small>Speaking or pressing push-to-talk interrupts Jarvis immediately while it is talking.</small></span>
+        </label>
+        <label className="check">
+          <input type="checkbox" checked={settings.voice.browser_tts_fallback ?? false} disabled={!voices} onChange={(e) => patch({ voice: { browser_tts_fallback: e.target.checked } })} />
+          <span><strong>Browser speech fallback only</strong><small>{voices ? 'Leave off for backend-owned TTS; enable only to delegate spoken replies to browser speech synthesis.' : 'Browser speech synthesis is unavailable in this window.'}</small></span>
         </label>
       </section>
 
-      {canBackground && (
+      {(canBackground || integrations?.startup?.supported) && (
       <section className="card" aria-labelledby="s-background">
-        <h2 id="s-background">Running in the background</h2>
+        <div className="card__head">
+          <h2 id="s-background">Running in the background</h2>
+          {integrations?.startup?.supported && (
+            <span className={`chip-s chip-s--${integrations.startup.enabled ? 'ok' : 'quiet'}`} role="status">
+              Startup: {integrations.startup.enabled ? `Enabled (${integrations.startup.delay_seconds}s logon delay)` : 'Disabled'}
+            </span>
+          )}
+        </div>
+        {canBackground && (
         <label className="check">
           <input type="checkbox" checked={background.keep_running} onChange={(e) => patch({ background: { keep_running: e.target.checked } })} />
           <span><strong>Keep running when I close the window</strong>
             <small>The window hides and Jarvis stays in the notification area by the clock, so {settings.voice.wake_word ? 'saying “Jarvis”' : 'the wake word, once you switch it on above,'} and <kbd>{hotkeys.summon}</kbd> still bring it back. {settings.voice.wake_word ? 'The microphone stays in use while it is hidden. ' : ''}To stop it completely, right-click the icon and choose Quit.</small></span>
         </label>
+        )}
         <label className="check">
-          <input type="checkbox" checked={background.start_at_login} onChange={(e) => patch({ background: { start_at_login: e.target.checked } })} />
+          <input
+            type="checkbox"
+            checked={integrations?.startup?.supported ? integrations.startup.enabled : background.start_at_login}
+            onChange={(e) => {
+              if (integrations?.startup?.supported) {
+                send({ type: 'startup.action', action: e.target.checked ? 'enable' : 'disable' });
+              } else {
+                patch({ background: { start_at_login: e.target.checked } });
+              }
+            }}
+          />
           <span><strong>Start when I sign in to {OS_NAME}</strong>
-            <small>Starts quietly in the notification area, with no window, so it is ready to be called after a restart.</small></span>
+            <small>Uses Windows Task Scheduler ({integrations?.startup?.task_name ?? 'JARVIS'}) with a {integrations?.startup?.delay_seconds ?? 20}s logon delay, no administrator privileges, and starts quietly in the system tray.</small></span>
         </label>
+        {integrations?.startup?.supported && (
+          <div className="field__row" style={{ marginTop: 10, gap: 8, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              disabled={integrations.startup.enabled}
+              onClick={() => send({ type: 'startup.action', action: 'enable' })}
+            >
+              Enable automatic startup
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              disabled={!integrations.startup.enabled}
+              onClick={() => send({ type: 'startup.action', action: 'disable' })}
+            >
+              Disable automatic startup
+            </button>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => send({ type: 'startup.action', action: 'start_now' })}
+            >
+              Start JARVIS now
+            </button>
+          </div>
+        )}
       </section>
       )}
 

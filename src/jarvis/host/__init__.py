@@ -156,9 +156,26 @@ def tone_wav(freq: float, ms: int, volume: float = 0.35) -> bytes:
     return buffer.getvalue()
 
 
-def play_wav(wav: bytes) -> None:
+def play_wav(wav: bytes, abort_event: Any = None) -> None:
     """Play a WAV through the default output and wait for it to finish."""
-    _need("play_wav", "Audio playback")(wav)
+    fn = _need("play_wav", "Audio playback")
+    if abort_event is None:
+        fn(wav)
+    else:
+        try:
+            fn(wav, abort_event=abort_event)
+        except TypeError:
+            fn(wav)
+
+
+def stop_playback() -> None:
+    """Immediately stop any active host audio or speech playback. Never raises."""
+    fn = getattr(_impl, "stop_playback", None)
+    if fn:
+        try:
+            fn()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def beep(freq: int = 1000, ms: int = 400) -> None:

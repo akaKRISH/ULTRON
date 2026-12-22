@@ -1,11 +1,12 @@
 import { useEffect } from 'react';
-import { ClipboardList, ListChecks, Minus, Settings as Cog, Square, TerminalSquare, WifiOff, Wrench, X } from 'lucide-react';
+import { ClipboardList, Cpu, ListChecks, Minus, Settings as Cog, Square, TerminalSquare, WifiOff, Wrench, X } from 'lucide-react';
 import { AuditView } from './Audit';
 import { Console } from './Console';
 import { Backdrop, Scramble } from './Hud';
 import { Onboarding } from './Onboarding';
 import type { AgentState } from './protocol';
 import { RepairView } from './Repair';
+import { ResourcesView } from './Resources';
 import { RunsView } from './Runs';
 import { SettingsView } from './Settings';
 import { send } from './socket';
@@ -22,6 +23,7 @@ const NAV: { id: View; label: string; icon: typeof Cog; key: string }[] = [
   { id: 'repair', label: 'Repair', icon: Wrench, key: '3' },
   { id: 'settings', label: 'Settings', icon: Cog, key: '4' },
   { id: 'runs', label: 'Runs', icon: ListChecks, key: '5' },
+  { id: 'resources', label: 'Resources', icon: Cpu, key: '6' },
 ];
 
 function TitleBar() {
@@ -35,6 +37,8 @@ function TitleBar() {
   const killKey = useHud((s) => s.hotkeys.kill);
   const setView = useHud((s) => s.setView);
   const wake = useHud((s) => s.integrations?.wake);
+  const voiceStage = useHud((s) => s.voice.stage);
+  const voiceError = useHud((s) => s.voice.error);
   const online = conn === 'online';
   useEffect(() => { document.title = name.replace(/\./g, ''); }, [name]);
   return (
@@ -50,6 +54,11 @@ function TitleBar() {
             title={wake.silent ? 'The microphone is sending silence — it may be muted' : wake.state === 'error' ? wake.error : `Listening for "${name.replace(/\./g, '')}" on ${wake.device || 'the microphone'} — audio stays on this machine`}>
             <i aria-hidden="true" />{wake.silent ? 'Mic silent' : wake.state === 'listening' ? `Say "${name.replace(/\./g, '')}"` : wake.state === 'error' ? 'Mic error' : 'Wake starting'}
           </button>
+        )}
+        {voiceStage !== 'idle' && (
+          <span className={`chip-s chip-s--${voiceStage === 'error' ? 'bad' : voiceStage === 'speaking' ? 'ok' : 'wake'}`} title={voiceError || `Voice state: ${voiceStage}`}>
+            <i aria-hidden="true" />{voiceStage === 'speaking' ? 'Voice speaking' : voiceStage === 'error' ? 'Voice error' : `Voice ${voiceStage}`}
+          </span>
         )}
         <span className="chip-s chip-s--quiet" title="Kill switch: cancels every run and denies pending approvals">Stop · {killKey}</span>
       </div>
@@ -94,22 +103,29 @@ function ConnectionBanner() {
   return <div className={`banner banner--${conn}`} role="alert"><WifiOff size={14} aria-hidden="true" />{text}</div>;
 }
 
-/** Speak finished replies with the system voices when enabled (FR-V3). */
+/** Browser speech synthesis fallback: only active when explicitly enabled in Voice settings. */
 function useSpeech() {
   const spoken = useHud((s) => s.lastSpoken);
-  const enabled = useHud((s) => s.settings?.voice.speak ?? false);
+  const enabled = useHud((s) => (s.settings?.voice.speak ?? false) && (s.settings?.voice.browser_tts_fallback ?? false));
+  const rate = useHud((s) => s.settings?.voice.tts_rate ?? 1.0);
   const chosen = useHud((s) => s.settings?.voice.tts_voice || s.integrations?.default_voice || '');
   useEffect(() => {
-    if (!enabled || !spoken || typeof window.speechSynthesis === 'undefined') return;
+    if (typeof window.speechSynthesis === 'undefined') return;
+    if (!enabled) {
+      window.speechSynthesis.cancel();
+      return;
+    }
+    if (!spoken) return;
     window.speechSynthesis.cancel();
     const plain = spoken.text.replace(/[*`#]/g, '').slice(0, 1200);
     const utterance = new SpeechSynthesisUtterance(plain);
+    utterance.rate = Math.max(0.5, Math.min(2.0, rate));
     // Use the same voice as the wake reply. Browser voice names carry the person's name ("Microsoft George …").
     const person = /Microsoft (\w+)/.exec(chosen)?.[1];
     const match = person ? window.speechSynthesis.getVoices().find((v) => v.name.includes(person)) : undefined;
     if (match) utterance.voice = match;
     window.speechSynthesis.speak(utterance);
-  }, [enabled, spoken, chosen]);
+  }, [enabled, rate, spoken, chosen]);
 }
 
 export function App() {
@@ -148,7 +164,7 @@ export function App() {
       <div className="body">
         <Rail />
         <div id="view-root" className="view-root" tabIndex={-1}>
-          {view === 'console' ? <Console /> : view === 'audit' ? <AuditView /> : view === 'repair' ? <RepairView /> : view === 'runs' ? <RunsView /> : <SettingsView />}
+          {view === 'console' ? <Console /> : view === 'audit' ? <AuditView /> : view === 'repair' ? <RepairView /> : view === 'runs' ? <RunsView /> : view === 'resources' ? <ResourcesView /> : <SettingsView />}
         </div>
       </div>
     </div>

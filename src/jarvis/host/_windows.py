@@ -45,10 +45,43 @@ def clipboard_set(text: str) -> None:
         clip.CloseClipboard()
 
 
-def play_wav(wav: bytes) -> None:
+def _wav_duration_s(wav: bytes) -> float:
+    import io
+    import wave
+
+    try:
+        with wave.open(io.BytesIO(wav), "rb") as w:
+            rate = w.getframerate() or 22050
+            return w.getnframes() / float(rate)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def play_wav(wav: bytes, abort_event: Any = None) -> None:
     import winsound
 
-    winsound.PlaySound(wav, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+    if abort_event is None:
+        winsound.PlaySound(wav, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+        return
+    if abort_event.is_set():
+        return
+    duration = _wav_duration_s(wav)
+    if duration <= 0.0:
+        winsound.PlaySound(wav, winsound.SND_MEMORY | winsound.SND_NODEFAULT)
+        return
+    winsound.PlaySound(wav, winsound.SND_MEMORY | winsound.SND_NODEFAULT | winsound.SND_ASYNC)
+    deadline = time.monotonic() + duration + 0.05
+    while time.monotonic() < deadline:
+        if abort_event.is_set():
+            winsound.PlaySound(None, 0)
+            return
+        time.sleep(0.025)
+
+
+def stop_playback() -> None:
+    import winsound
+
+    winsound.PlaySound(None, 0)
 
 
 def beep(freq: int, ms: int) -> None:

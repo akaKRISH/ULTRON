@@ -7,6 +7,17 @@ export type Tier = 0 | 1 | 2 | 3;
 
 export type ThemeId = 'ion' | 'holographic' | 'sovereign';
 
+export interface AudioDevice {
+  id: string;
+  name: string;
+  kind: 'input' | 'output';
+  index: number;
+  is_default: boolean;
+  channels: number;
+  sample_rate: number;
+  host_api: string;
+}
+
 export interface Settings {
   onboarding_complete: boolean;
   assistant_name: string;
@@ -17,7 +28,8 @@ export interface Settings {
     wake_ack: boolean; wake_reply: string; wake_aliases: string[];
     stt_model: string; corrections: Record<string, string>; trained_at: string | null; tts_voice: string; wake_listen: boolean;
     listen_window_s: number; listen_pause_s: number;
-    stt_engine: string; stt_cloud_model: string; tts_engine: string; tts_cloud_model: string; tts_cloud_voice: string };
+    stt_engine: string; stt_cloud_model: string; tts_engine: string; tts_cloud_model: string; tts_cloud_voice: string;
+    tts_rate?: number; input_device?: string; output_device?: string; barge_in?: boolean; browser_tts_fallback?: boolean };
   background?: { keep_running: boolean; start_at_login: boolean };
   max_steps: number;
   autonomy: 'guarded' | 'trusted';
@@ -46,6 +58,20 @@ export interface CalibrationItem { text: string; recognised: boolean; alias: str
 
 export interface ToolInfo { name: string; description: string; tier: Tier; module: string }
 
+export interface StartupStatus {
+  supported: boolean;
+  enabled: boolean;
+  task_name: string;
+  delay_seconds: number;
+  executable: string;
+  working_dir: string;
+  arguments: string;
+  registered_executable?: string;
+  registered_working_dir?: string;
+  matches_current: boolean;
+  ollama_running: boolean;
+}
+
 export interface Integrations {
   email: { configured: boolean; has_password: boolean };
   mcp: { name: string; state: 'connecting' | 'signin' | 'ready' | 'error'; error: string; tools: number; target: string }[];
@@ -53,10 +79,13 @@ export interface Integrations {
   tools?: ToolInfo[];
   wake: { state: 'off' | 'starting' | 'listening' | 'error'; error: string; device: string; wakes: number; silent: boolean;
     speech: 'off' | 'loading' | 'ready' | 'unavailable'; utterances: number; near_misses: string[]; voiceprint?: number };
+  voice_session?: { state: string; error: string; ptt_active: boolean; speaking: boolean; input_device: string; output_device: string; tts_rate: number; barge_in: boolean; browser_tts_fallback: boolean; active_run_id: string | null };
+  audio_devices?: { inputs: AudioDevice[]; outputs: AudioDevice[] };
   voices: { name: string; gender: string; language: string }[];
   default_voice: string;
   vault: string[];
   speech?: { stt: SpeechEngine[]; tts: SpeechEngine[] };
+  startup?: StartupStatus;
 }
 
 export interface ProviderStatus {
@@ -157,8 +186,127 @@ export interface RunPage {
   result: Record<string, unknown> | null; error: string | null;
 }
 
+export type ResourceProfile = 'idle' | 'interactive' | 'intensive' | 'low_resource' | 'battery';
+
+export interface ResourceGpuInfo {
+  index: number;
+  name: string;
+  vendor: string;
+  total_vram_mb: number;
+  used_vram_mb: number;
+  free_vram_mb: number;
+  utilization_percent: number;
+  temp_c: number | null;
+  power_w: number | null;
+  driver_version: string;
+  compute_cap: string;
+  pstate: string;
+  is_discrete: boolean;
+}
+
+export interface LocalModelInfo {
+  name: string;
+  provider: string;
+  size_gb: number;
+  params: string;
+  quant: string;
+  context_length: number;
+  capabilities: string[];
+  estimated_vram_mb: number;
+  estimated_ram_spill_mb: number;
+  fits_vram: boolean;
+  loaded: boolean;
+  active_vram_mb: number;
+  is_cloud_proxy: boolean;
+}
+
+export interface BenchmarkRecord {
+  target: string;
+  backend: string;
+  ok: boolean;
+  cold_ms: number | null;
+  warm_ms: number | null;
+  load_ms: number | null;
+  tok_per_s: number | null;
+  vram_mb: number | null;
+  tool_ok: boolean | null;
+  error: string;
+  created_at: string;
+}
+
+export interface ResourcesSnapshot {
+  hardware: {
+    timestamp: string;
+    os_name: string;
+    os_version: string;
+    cpu: {
+      model: string;
+      architecture: string;
+      physical_cores: number;
+      logical_threads: number;
+      utilization_percent: number;
+      max_clock_mhz: number;
+      current_clock_mhz: number;
+    };
+    memory: {
+      total_gb: number;
+      available_gb: number;
+      used_gb: number;
+      percent: number;
+      swap_total_gb: number;
+      swap_used_gb: number;
+      swap_percent: number;
+    };
+    gpus: ResourceGpuInfo[];
+    primary_gpu: ResourceGpuInfo | null;
+    disks: { mount: string; free_gb: number; total_gb: number; percent: number; bus_type: string; media_type: string; read_mb_s: number | null; write_mb_s: number | null }[];
+    battery: { present: boolean; plugged: boolean; percent: number } | null;
+    net_down_kbps: number;
+    net_up_kbps: number;
+    acceleration_apis: string[];
+    top_processes: { name: string; mem_mb: number; cpu_percent: number; count: number }[];
+  };
+  software: {
+    scanned_at: string;
+    ollama_running: boolean;
+    ollama_version: string;
+    ollama_cuda_dirs: string[];
+    lmstudio_running: boolean;
+    omnivoice_python: string;
+    omnivoice_cuda: boolean;
+    winrt_ocr_langs: string[];
+    ffmpeg_path: string;
+    hf_cache_dir: string;
+    whisper_cache_dir: string;
+    dev_tools: Record<string, string>;
+    local_models: LocalModelInfo[];
+  };
+  profile: {
+    profile: ResourceProfile;
+    reason: string;
+    max_agents: number;
+    max_bg_tasks: number;
+    allow_embeddings: boolean;
+    allow_omnivoice: boolean;
+    prefer_cuda_stt: boolean;
+    stt_model: string;
+    default_num_ctx: number;
+    ollama_keep_alive: string | number;
+    telemetry_interval_s: number;
+  };
+  manual_profile: ResourceProfile | null;
+  gpu_owner: string;
+  workload_slots: Record<string, number>;
+  active_agents: { id: string; name?: string; goal: string; status: string; progress: number }[];
+  bg_tasks: { id: string; name: string; status: string; progress: number }[];
+  active_model: Record<string, unknown> | null;
+  benchmarks: BenchmarkRecord[];
+  decisions: Record<string, unknown>[];
+}
+
 export type ServerMessage =
   | ({ type: 'runs.page'; poll: boolean } & RunPage)
+  | ({ type: 'resources' } & ResourcesSnapshot)
   | {
       type: 'ready';
       v: number;
@@ -193,7 +341,7 @@ export type ServerMessage =
   | { type: 'selfheal'; faults: Fault[]; repairs: Recovery[] }
   | { type: 'wake.calibration'; state: 'listening' | 'done' | 'unavailable'; items: CalibrationItem[] }
   | ({ type: 'voice.training' } & VoiceTraining)
-  | { type: 'voice.session'; state: 'listening' | 'final' | 'ended'; text: string; window_s?: number }
+  | { type: 'voice.session'; state: 'idle' | 'wake' | 'listening' | 'processing' | 'speaking' | 'final' | 'ended' | 'error'; text: string; window_s?: number; ptt?: boolean; error?: string; detail?: string; submitted?: boolean; input_device?: string; output_device?: string }
   | { type: 'voice.level'; level: number }
   | { type: 'notice'; level: 'info' | 'warn'; message: string }
   | { type: 'error'; message: string; code: string; run_id?: string }
@@ -232,8 +380,12 @@ export type ClientMessage =
   | { type: 'wake.calibrate' }
   | { type: 'voice.train'; action: 'start' | 'skip' | 'cancel' }
   | { type: 'voice.preview'; voice: string }
+  | { type: 'voice.ptt'; action: 'start' | 'stop' | 'toggle' }
+  | { type: 'voice.stop_speaking' }
   | { type: 'selfheal.action'; action: 'list' | 'propose' | 'apply' | 'rollback' | 'dismiss'; fault_id?: string }
-  | { type: 'client.error'; message: string; stack?: string };
+  | { type: 'client.error'; message: string; stack?: string }
+  | { type: 'resources.action'; action: 'refresh' | 'set_profile' | 'run_benchmarks' | 'unload_model'; profile?: ResourceProfile | 'auto'; model?: string }
+  | { type: 'startup.action'; action: 'enable' | 'disable' | 'start_now' | 'refresh' };
 
 export interface SpeechEngine { id: string; label: string; note: string; model: string; voice: string; ready: boolean; selectable: boolean }
 export interface Fault {

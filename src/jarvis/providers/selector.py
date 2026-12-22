@@ -45,7 +45,8 @@ _PROBE_TOOL = {
 # Ids that are never general chat models, whatever the provider's list says.
 _NOT_CHAT = re.compile(
     r"(?i)embed|rerank|retriev|whisper|tts|speech|audio|dall-?e|imagen|image-|-image|video|clip|moderat|guard|"
-    r"safety|pii|parse|ocr|translate|detector|calibration|diffusion|realtime|transcri|starcoder|codestral-embed"
+    r"safety|pii|parse|ocr|translate|detector|calibration|diffusion|realtime|transcri|starcoder|codestral-embed|"
+    r"\bbge[-_/]|\bnomic[-_]|^e5-|minilm|all-mpnet|snowflake-arctic-embed"
 )
 
 _TIER_WORDS: list[tuple[str, float]] = [

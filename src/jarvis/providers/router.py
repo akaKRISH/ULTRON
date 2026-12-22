@@ -65,13 +65,15 @@ def _default_factory(spec: ProviderSpec, key: str | None) -> Provider:
 class Router:
     def __init__(self, get_settings: Callable[[], dict[str, Any]], factory: ProviderFactory = _default_factory,
                  key_lookup: Callable[[str], str | None] = secrets.get_key,
-                 bench_store: BenchStore | None = None) -> None:
+                 bench_store: BenchStore | None = None,
+                 resource_manager: Any = None) -> None:
         self._get_settings = get_settings
         self._factory = factory
         self._key_lookup = key_lookup
         self._clients: dict[str, tuple[str | None, Provider]] = {}
         self._status: dict[str, ProviderStatus] = {}
         self._bench_store = bench_store
+        self._rm = resource_manager
         self._bench: dict[str, dict[str, Any]] = dict(bench_store(None)) if bench_store else {}
         self._bench_tasks: dict[str, asyncio.Task[None]] = {}
         self.on_change: Callable[[], Awaitable[None]] | None = None
@@ -153,12 +155,35 @@ class Router:
         if pinned:
             st.model = st.fast_model = pinned  # an explicit choice in Settings always wins
         elif spec.local:
-            # Never test local models automatically: probing would load multi-GB models into memory.
+            # Auto-select verified VRAM-fitting local model via ResourceManager when unpinned; avoid oversized loads.
+            chat_models = [m for m in st.models if selector.is_chat_candidate(m) and not m.endswith(":cloud")]
             if spec.id == "lmstudio" and isinstance(client, OpenAICompatProvider):
                 loaded = await client.loaded_models()
                 st.model = loaded[0] if loaded else None
-            elif len(st.models) == 1:
-                st.model = st.models[0]
+            elif spec.id == "ollama":
+                chosen = None
+                if self._rm is not None:
+                    best = self._rm.benchmarks.best_local_model("ollama")
+                    if best and best in chat_models and self._rm.admit_local_model(best).allowed:
+                        chosen = best
+                    if not chosen:
+                        for cand in chat_models:
+                            if self._rm.admit_local_model(cand).allowed:
+                                chosen = cand
+                                break
+                if not chosen and len(chat_models) == 1:
+                    chosen = chat_models[0]
+                elif not chosen:
+                    small = [m for m in chat_models if any(tok in m.lower() for tok in (":1b", ":2b", ":3b", ":4b", "4b"))]
+                    if small:
+                        chosen = small[0]
+                st.model = chosen
+                if isinstance(client, OpenAICompatProvider) and self._rm is not None:
+                    budget = self._rm.refresh_profile()
+                    client.ollama_num_ctx = budget.default_num_ctx
+                    client.ollama_keep_alive = budget.ollama_keep_alive
+            elif len(chat_models) == 1:
+                st.model = chat_models[0]
             st.fast_model = st.model
         else:
             self._auto_select(spec, client, st)
@@ -224,6 +249,10 @@ class Router:
             known = {s.id: s for s in all_specs(settings)}
             order = [p for p in routing["order"] if p in known]
             order += [pid for pid in known if pid not in order]
+            if role == "fast" and mode != "cloud":
+                local_ids = [p for p in order if known.get(p) and known[p].local]
+                cloud_ids = [p for p in order if p not in local_ids]
+                order = [*local_ids, *cloud_ids]
         by_id = {s.id: s for s in all_specs(settings)}
         routes: list[Route] = []
         for pid in order:
@@ -234,10 +263,18 @@ class Router:
             if (mode == "local" and not spec.local) or (mode == "cloud" and spec.local):
                 continue
             first = (st.fast_model or st.model) if role == "fast" else st.model
-            routes.append(Route(pid, first))
+            if spec.local and self._rm is not None and not first.endswith(":cloud"):
+                adm = self._rm.admit_local_model(first)
+                if not adm.allowed:
+                    first = adm.fallback_model or ""
+            if first:
+                routes.append(Route(pid, first))
             # The provider's other tested models are the next fallbacks before moving to another provider.
             for other in (st.model, st.fast_model, *st.alternates):
                 if other and all(r.model != other or r.provider != pid for r in routes):
+                    if spec.local and self._rm is not None and not other.endswith(":cloud"):
+                        if not self._rm.admit_local_model(other).allowed:
+                            continue
                     routes.append(Route(pid, other))
         return routes
 

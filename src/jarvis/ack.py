@@ -25,6 +25,8 @@ PREFERRED_MALE = ("George", "Ravi", "David", "Mark", "James", "Guy", "Ryan",
                   "Daniel", "Alex", "Oliver", "Arthur", "Aaron", "Tom", "Fred")
 
 _speak_lock = threading.Lock()
+_abort_lock = threading.Lock()
+_active_abort: threading.Event | None = None
 _chime_lock = threading.Lock()
 _chime: bytes | None = None
 _voices_cache: list[dict[str, str]] | None = None
@@ -117,33 +119,81 @@ def default_voice() -> str:
     return males[0] if males else (voices[0]["name"] if voices else "")
 
 
-def _say(text: str, voice_name: str) -> None:
-    if not _speak_lock.acquire(blocking=False):
-        return  # already speaking; do not stack replies
+def stop() -> None:
+    """Stop any in-progress acknowledgement or system speech immediately."""
+    with _abort_lock:
+        ev = _active_abort
+    if ev is not None:
+        ev.set()
+    host.stop_playback()
+
+
+def _speak_windows(text: str, voice_name: str, rate: float, abort: threading.Event) -> None:
+    import pythoncom
+    import win32com.client
+
+    pythoncom.CoInitialize()
     try:
+        voice = win32com.client.Dispatch("SAPI.SpVoice")
+        wanted = voice_name or default_voice()
+        if wanted:
+            for token in _tokens():
+                if str(token.GetDescription()) == wanted:
+                    voice.Voice = token
+                    break
+        clamped = max(0.5, min(2.0, float(rate)))
+        voice.Rate = max(-10, min(10, round((clamped - 1.0) * 10)))
+        if abort.is_set():
+            return
+        voice.Speak(text, 1)  # SVSFAsync: allows sub-50ms cancellation on the same COM thread
+        while not voice.WaitUntilDone(40):
+            if abort.is_set():
+                voice.Speak("", 2)  # SVSFPurgeBeforeSpeak
+                break
+    finally:
+        pythoncom.CoUninitialize()
+
+
+def _run_speak_locked(text: str, voice_name: str, rate: float, abort_event: threading.Event | None) -> None:
+    global _active_abort
+    abort = abort_event or threading.Event()
+    with _abort_lock:
+        _active_abort = abort
+    try:
+        if abort.is_set():
+            return
         if not host.IS_WINDOWS:
             if host.IS_MAC:
-                host.mac.speak(text, voice_name or default_voice())
+                host.mac.speak(text, voice_name or default_voice(), rate=rate, abort_event=abort)
             return
-        import pythoncom
-        import win32com.client
-
-        pythoncom.CoInitialize()
-        try:
-            voice = win32com.client.Dispatch("SAPI.SpVoice")
-            wanted = voice_name or default_voice()
-            if wanted:
-                for token in _tokens():
-                    if str(token.GetDescription()) == wanted:
-                        voice.Voice = token
-                        break
-            voice.Speak(text)
-        finally:
-            pythoncom.CoUninitialize()
+        _speak_windows(text, voice_name, rate, abort)
     except Exception:
         log.debug("spoken reply failed", exc_info=True)
     finally:
+        with _abort_lock:
+            if _active_abort is abort:
+                _active_abort = None
         _speak_lock.release()
+
+
+def speak_sync(
+    text: str,
+    voice_name: str = "",
+    rate: float = 1.0,
+    abort_event: threading.Event | None = None,
+) -> None:
+    """Speak synchronously with optional cancellation and speaking-rate control."""
+    if not text.strip():
+        return
+    if not _speak_lock.acquire(timeout=1.0):
+        return
+    _run_speak_locked(text, voice_name, rate, abort_event)
+
+
+def _say(text: str, voice_name: str, rate: float = 1.0) -> None:
+    if not _speak_lock.acquire(blocking=False):
+        return  # already speaking; do not stack replies
+    _run_speak_locked(text, voice_name, rate, None)
 
 
 def _ring() -> None:
@@ -165,7 +215,7 @@ def chime() -> None:
     threading.Thread(target=_ring, name="jarvis-chime", daemon=True).start()
 
 
-def speak(text: str, voice_name: str = "") -> None:
+def speak(text: str, voice_name: str = "", rate: float = 1.0) -> None:
     """Say a short phrase in the chosen (or default male) voice without blocking the caller."""
     if text.strip():
-        threading.Thread(target=_say, args=(text[:300], voice_name), name="jarvis-speak", daemon=True).start()
+        threading.Thread(target=_say, args=(text[:300], voice_name, rate), name="jarvis-speak", daemon=True).start()

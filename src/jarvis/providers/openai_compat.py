@@ -13,7 +13,7 @@ from ..config import ProviderSpec
 from .base import Completion, Message, ProviderError, StreamEvent, TextDelta, ToolCall, ToolSchema
 
 _NON_CHAT_HINTS = ("embed", "rerank", "whisper", "tts", "dall-e", "image", "moderation", "guard", "safety",
-                   "parse", "translate", "audio", "realtime")
+                   "parse", "translate", "audio", "realtime", "bge-", "nomic-")
 
 
 # Endpoints known to accept stream_options; others are left alone rather than risk a rejected request.
@@ -83,16 +83,26 @@ class OpenAICompatProvider:
         return [i for i in ids if not any(h in i.lower() for h in _NON_CHAT_HINTS)]
 
     async def loaded_models(self) -> list[str]:
-        """LM Studio only: models currently in memory (avoids auto-loading a 17 GB model)."""
-        if self.spec.id != "lmstudio" or not self.spec.base_url:
+        """Local runtimes only: models currently resident in memory (prevents unintended swaps)."""
+        if not self.spec.base_url:
             return []
-        url = self.spec.base_url.replace("/v1", "/api/v0/models")
-        try:
-            async with httpx.AsyncClient(timeout=3.0) as http:
-                data = (await http.get(url)).json().get("data", [])
-        except (httpx.HTTPError, ValueError):
-            return []
-        return [m["id"] for m in data if m.get("state") == "loaded" and m.get("type") in ("llm", "vlm")]
+        if self.spec.id == "lmstudio":
+            url = self.spec.base_url.replace("/v1", "/api/v0/models")
+            try:
+                async with httpx.AsyncClient(timeout=3.0) as http:
+                    data = (await http.get(url)).json().get("data", [])
+                return [m["id"] for m in data if m.get("state") == "loaded" and m.get("type") in ("llm", "vlm")]
+            except (httpx.HTTPError, ValueError):
+                return []
+        if self.spec.id == "ollama":
+            url = self.spec.base_url.replace("/v1", "/api/ps")
+            try:
+                async with httpx.AsyncClient(timeout=2.5) as http:
+                    data = (await http.get(url)).json().get("models", [])
+                return [str(m.get("name") or "") for m in data if m.get("name")]
+            except (httpx.HTTPError, ValueError):
+                return []
+        return []
 
     async def stream(
         self, model: str, system: str, messages: list[Message], tools: list[ToolSchema]
@@ -100,6 +110,10 @@ class OpenAICompatProvider:
         kwargs: dict[str, Any] = {"model": model, "messages": _to_wire(system, messages), "stream": True}
         if self.spec.id in _USAGE_IN_STREAM:
             kwargs["stream_options"] = {"include_usage": True}  # token counts for the session readout
+        if self.spec.id == "ollama":
+            ctx = getattr(self, "ollama_num_ctx", 4096)
+            ka = getattr(self, "ollama_keep_alive", "5m")
+            kwargs["extra_body"] = {"options": {"num_ctx": ctx}, "keep_alive": ka}
         if tools:
             kwargs["tools"] = [
                 {"type": "function",

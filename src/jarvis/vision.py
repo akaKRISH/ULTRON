@@ -16,6 +16,7 @@ from __future__ import annotations
 import base64
 import io
 import logging
+import sys
 import threading
 from pathlib import Path
 from typing import Any
@@ -87,9 +88,71 @@ def capture_window(title: str = "") -> bytes | None:
     return capture_screen(region=region)
 
 
+def _ocr_winrt(image_bytes: bytes) -> str:
+    """Run native Windows WinRT OCR engine on PNG/JPEG image bytes without extra dependencies."""
+    if sys.platform != "win32":
+        return ""
+    import subprocess
+    import tempfile
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tf.write(image_bytes)
+        tmp_path = Path(tf.name)
+
+    ps = """
+param([string]$ImgPath)
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine,Windows.Media.Ocr,ContentType=WindowsRuntime]
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+  $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+function Await($WinRtTask, $ResultType) {
+  $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+  $netTask = $asTask.Invoke($null, @($WinRtTask))
+  $netTask.Wait(-1) | Out-Null
+  $netTask.Result
+}
+$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ImgPath)) ([Windows.Storage.StorageFile])
+$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+$ocr = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $ocr) { exit 2 }
+$res = Await ($ocr.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])
+Write-Output $res.Text
+""".strip()
+
+    kwargs: dict[str, Any] = {}
+    if hasattr(subprocess, "CREATE_NO_WINDOW"):
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    try:
+        done = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps, "-ImgPath", str(tmp_path)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=12,
+            **kwargs,
+        )
+        if done.returncode == 0 and done.stdout.strip():
+            return done.stdout.strip()
+    except Exception:
+        log.debug("WinRT OCR failed", exc_info=True)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return ""
+
+
 def ocr_local(image_bytes: bytes, lang: str = "eng") -> str:
-    """Extract text from an image using local OCR (Tesseract or EasyOCR fallback)."""
+    """Extract text from an image using local OCR (Windows WinRT OCR first, then Tesseract/EasyOCR)."""
     with _ocr_lock:
+        if sys.platform == "win32":
+            text = _ocr_winrt(image_bytes)
+            if text:
+                return text
+
         try:
             from PIL import Image
             import pytesseract

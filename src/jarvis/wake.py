@@ -94,12 +94,102 @@ def load_model() -> Any:
                  melspec_model_path=str(melspec), embedding_model_path=str(embedding))
 
 
-def load_stt(name: str = STT_MODEL) -> Any:
-    """English speech model (about 145 MB, downloaded once into data/stt)."""
+def _configure_whisper_cuda_dlls() -> list[str]:
+    """Load Ollama's bundled CUDA 12 DLLs if available for isolated CTranslate2 acceleration."""
+    try:
+        from .resources.lifecycle import configure_cuda_env
+
+        return configure_cuda_env()
+    except (ImportError, OSError, RuntimeError):
+        return []
+
+
+def _cuda_device_count() -> int:
+    try:
+        import ctranslate2
+
+        return int(ctranslate2.get_cuda_device_count())
+    except (ImportError, OSError, RuntimeError):
+        return 0
+
+
+def _has_whisper_cuda_headroom(min_vram_mb: float = 900.0, min_ram_gb: float = 1.2) -> bool:
+    """Check whether GPU VRAM and host RAM have headroom for Faster-Whisper CUDA without starving Qwen/OS."""
+    try:
+        from .tools import context as tool_context
+
+        hub = getattr(tool_context, "_hub", None)
+        rm = getattr(hub, "rm", None) if hub is not None else None
+        if rm is not None:
+            budget = rm.refresh_profile()
+            if not budget.prefer_cuda_stt:
+                return False
+            snap = rm._last_snapshot or rm.sample_hardware()
+        else:
+            from .resources import HardwareMonitor
+
+            snap = HardwareMonitor().sample()
+        if snap.memory.available_gb < min_ram_gb:
+            return False
+        gpu = snap.primary_gpu
+        return gpu is None or gpu.free_vram_mb >= min_vram_mb
+    except Exception:  # noqa: BLE001 - fail open to standard CUDA probe if telemetry is unavailable
+        return True
+
+
+def _find_cached_whisper_dir(name: str) -> Path | None:
+    """Locate already-downloaded faster-whisper snapshot directory to avoid redundant downloads."""
+    repo_dir = f"models--Systran--faster-whisper-{name}"
+    roots = [
+        STT_DIR,
+        Path.home() / ".cache" / "whisper",
+        Path.home() / ".cache" / "huggingface" / "hub",
+        Path("E:/AI_Models/whisper"),
+        Path("E:/AI_Models/huggingface/hub"),
+    ]
+    for root in roots:
+        snaps = root / repo_dir / "snapshots"
+        if not snaps.is_dir():
+            continue
+        for snap in sorted(snaps.iterdir()):
+            if (snap / "model.bin").is_file():
+                return snap
+    return None
+
+
+def load_stt(name: str = STT_MODEL, *, device: str = "auto") -> Any:
+    """Load local Faster-Whisper model using CUDA if healthy, falling back cleanly to CPU."""
     from faster_whisper import WhisperModel
 
-    STT_DIR.mkdir(parents=True, exist_ok=True)
-    return WhisperModel(name, device="cpu", compute_type="int8", cpu_threads=4, download_root=str(STT_DIR))
+    cached = _find_cached_whisper_dir(name)
+    source = str(cached) if cached else name
+    local_only = cached is not None
+    if not local_only:
+        STT_DIR.mkdir(parents=True, exist_ok=True)
+
+    try_cuda = device == "cuda" or (device == "auto" and _cuda_device_count() > 0 and _has_whisper_cuda_headroom())
+    if try_cuda:
+        _configure_whisper_cuda_dlls()
+        try:
+            kwargs: dict[str, Any] = {"device": "cuda", "compute_type": "int8_float16"}
+            if local_only:
+                kwargs["local_files_only"] = True
+            else:
+                kwargs["download_root"] = str(STT_DIR)
+            model = WhisperModel(source, **kwargs)
+            log.info("Loaded Whisper %s on CUDA (%s)", name, "cached" if local_only else "download")
+            return model
+        except Exception as exc:
+            if device == "cuda":
+                raise
+            log.warning("CUDA Whisper init failed for %s (%s); falling back to CPU int8", name, exc)
+
+    cpu_kwargs: dict[str, Any] = {"device": "cpu", "compute_type": "int8", "cpu_threads": 4}
+    if local_only:
+        cpu_kwargs["local_files_only"] = True
+    else:
+        cpu_kwargs["download_root"] = str(STT_DIR)
+    return WhisperModel(source, **cpu_kwargs)
 
 
 # How speech models spell "Jarvis" for different voices and accents. Anything within one letter of
@@ -322,6 +412,9 @@ class WakeListener:
         self._heard_in_window = False  # part of a request has been gathered in the current listening window
         self.near_misses: deque[str] = deque(maxlen=6)  # phrases the wake model half-recognised (memory only)
         self.request_stt: Callable[[Any], str] | None = None  # a cloud engine for the request (never for the name)
+        self.input_device: str = ""
+        self.on_audio_frame: Callable[[Any, float], None] | None = None
+        self._ptt_active: bool = False
         self._recent: tuple[float, str] = (0.0, "")  # the last thing said before the name (memory only, a few seconds)
         self.voiceprint = Voiceprint()  # the owner's own way of saying the name, matched by sound (see voiceprint.py)
 
@@ -338,13 +431,17 @@ class WakeListener:
                 "voiceprint": len(self.voiceprint.templates)}
 
     def apply(self, enabled: bool, sensitivity: float, aliases: tuple[str, ...] | list[str] = (),
-              model: str = STT_MODEL, corrections: dict[str, str] | None = None) -> None:
+              model: str = STT_MODEL, corrections: dict[str, str] | None = None,
+              input_device: str | None = None) -> None:
         self.aliases = tuple(a for a in (normalise_phrase(x) for x in aliases) if a)
         self.corrections = dict(corrections or {})
-        if model != self.model_name:
+        device_changed = input_device is not None and input_device != self.input_device
+        if input_device is not None:
+            self.input_device = input_device
+        if model != self.model_name or device_changed:
             self.model_name = model
             if self._thread is not None and self._thread.is_alive():
-                self.stop()  # restart below with the new speech model
+                self.stop()  # restart below with the new speech model / input device
         # Sensitivity 0..1 from Settings maps to the fast path's score threshold: higher sensitivity, lower bar.
         self.threshold = min(0.9, max(0.15, 1.0 - float(sensitivity)))
         running = self._thread is not None and self._thread.is_alive()
@@ -492,6 +589,40 @@ class WakeListener:
         self._capture_parts = []
         self._capture_closing = False
         self._heard_in_window = False
+
+    def start_ptt(self) -> bool:
+        """Manually open a listening window for Push-to-Talk without waiting for the wake phrase."""
+        with self._fire_lock:
+            now = time.monotonic()
+            self._ptt_active = True
+            if self._capture_until == 0:
+                self._open_capture(now)
+        self._deliver(1.0, "", "early")
+        return True
+
+    def stop_ptt(self) -> bool:
+        """Release Push-to-Talk and finalise any gathered speech."""
+        with self._fire_lock:
+            self._ptt_active = False
+            active = self._capture_until > 0
+            if active:
+                self._capture_closing = True
+        if not active:
+            return False
+        if self._stt_thread is not None and self._stt_thread.is_alive():
+            self._queue_close()
+        else:
+            self._finish_capture()
+        return True
+
+    def cancel_capture(self) -> None:
+        """Abort an in-progress wake/PTT capture window without submitting a request."""
+        with self._fire_lock:
+            self._ptt_active = False
+            self._capture_until = 0.0
+            self._capture_parts = []
+            self._capture_closing = False
+        self._deliver(0.0, "", "ended")
 
     def _fire_final(self, score: float, command: str, heard_name: bool, text: str = "") -> None:
         """An utterance ended. `command` is what followed the name in it; `text` is everything that was said.
@@ -666,8 +797,12 @@ class WakeListener:
             import sounddevice as sd
 
             model = load_model()
+            from .voice.devices import is_device_disconnect_error, resolve_device_index
+
+            dev_idx = resolve_device_index(self.input_device, "input", sd_mod=sd)
             try:
-                self.device = str(sd.query_devices(kind="input")["name"])[:80]
+                dev_info = sd.query_devices(dev_idx, kind="input") if dev_idx is not None else sd.query_devices(kind="input")
+                self.device = str(dev_info["name"])[:80]
             except Exception as exc:
                 raise RuntimeError("No microphone was found.") from exc
             segmenter = SpeechSegmenter()
@@ -680,7 +815,15 @@ class WakeListener:
             partial_at = 0  # frame count at the last live-transcript refresh
             quiet_since = 0.0  # when the user last stopped speaking inside a listening window
             stats_at, win_peak, win_score, win_utts = time.monotonic(), 0, 0.0, self.utterances
-            with sd.InputStream(samplerate=SAMPLE_RATE, channels=1, dtype="int16", blocksize=FRAME) as stream:
+            stream_kwargs: dict[str, Any] = {
+                "samplerate": SAMPLE_RATE,
+                "channels": 1,
+                "dtype": "int16",
+                "blocksize": FRAME,
+            }
+            if dev_idx is not None:
+                stream_kwargs["device"] = dev_idx
+            with sd.InputStream(**stream_kwargs) as stream:
                 self._set("listening")
                 log.info("wake word listening on %s", self.device)
                 while not stop.is_set():
@@ -691,6 +834,11 @@ class WakeListener:
                     self.last_score = score
                     now = time.monotonic()
                     rms_raw = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2)))
+                    if self.on_audio_frame is not None:
+                        try:
+                            self.on_audio_frame(samples, rms_raw)
+                        except Exception:  # noqa: BLE001
+                            pass
                     self.level = max(min(1.0, rms_raw / 32768.0 * 12), self.level * 0.85)  # fast attack, slow release
                     raw_peak = int(np.abs(samples).max())
                     win_peak, win_score = max(win_peak, raw_peak), max(win_score, score)
@@ -721,9 +869,9 @@ class WakeListener:
                         window_over = now >= self._capture_until
                         # Mid-sentence when the window ends: let the speaker finish, within reason.
                         overrun = segmenter.active and now < self._capture_until + LISTEN_OVERRUN_S
-                        paused = (self.listen_pause > 0 and not segmenter.active and self._heard_in_window
-                                  and now - quiet_since >= self.listen_pause)
-                        if not self._capture_closing and ((window_over and not overrun) or paused):
+                        paused = (not self._ptt_active and self.listen_pause > 0 and not segmenter.active
+                                  and self._heard_in_window and now - quiet_since >= self.listen_pause)
+                        if not self._capture_closing and not self._ptt_active and ((window_over and not overrun) or paused):
                             if segmenter.active:  # past the overrun allowance: take what has been said so far
                                 cut = segmenter.partial()
                                 if cut is not None:
@@ -772,10 +920,10 @@ class WakeListener:
                 text = str(exc) or type(exc).__name__
                 if isinstance(exc, MemoryError):
                     text = "The computer is out of memory, so the wake word could not run. Close some apps and turn it on again."
-                if "Invalid" in text or "PortAudio" in type(exc).__name__ or "device" in text.lower():
-                    text = ("The microphone could not be opened. Allow the app you start Jarvis from under "
+                if is_device_disconnect_error(exc) or "Invalid" in text or "PortAudio" in type(exc).__name__ or "device" in text.lower():
+                    text = ("The microphone could not be opened or disconnected. Allow the app you start Jarvis from under "
                             "System Settings → Privacy & Security → Microphone." if sys.platform == "darwin" else
-                            "The microphone could not be opened. Check Windows microphone privacy settings.")
+                            "The microphone could not be opened or disconnected. Check Windows microphone privacy and connections.")
                 self._set("error", text[:200])
             return
         if not stop.is_set():

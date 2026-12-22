@@ -62,6 +62,13 @@ CREATE TABLE IF NOT EXISTS daily_notes (
     content TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS file_vectors (
+    path TEXT PRIMARY KEY,
+    dim INTEGER NOT NULL,
+    vec BLOB NOT NULL,
+    updated_at TEXT NOT NULL
+);
 """
 
 TEXT_EXTENSIONS = {
@@ -80,8 +87,9 @@ def _now() -> str:
 
 
 class FileIndex:
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, embed_fn: Any = None) -> None:
         self._lock = threading.Lock()
+        self._embed_fn = embed_fn
         self._db = sqlite3.connect(str(db_path), check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
@@ -89,6 +97,26 @@ class FileIndex:
             self._db.execute("PRAGMA journal_mode = WAL")
         self._db.executescript(_SCHEMA)
         self._indexing = False
+
+    def set_embed_fn(self, embed_fn: Any) -> None:
+        self._embed_fn = embed_fn
+
+    def index_embedding(self, path: str, text: str) -> bool:
+        """Compute and store vector embedding for an indexed file path if embedder is active."""
+        if not self._embed_fn or not text.strip():
+            return False
+        vec = self._embed_fn(text[:4000])
+        if not vec:
+            return False
+        from .resources.embeddings import pack_vector
+
+        with self._lock:
+            self._db.execute(
+                "INSERT INTO file_vectors(path, dim, vec, updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(path) DO UPDATE SET dim=excluded.dim, vec=excluded.vec, updated_at=excluded.updated_at",
+                (path, len(vec), pack_vector(vec), _now()),
+            )
+        return True
 
     def close(self) -> None:
         self._indexing = False
@@ -139,10 +167,32 @@ class FileIndex:
     def _safe_fts(query: str) -> str:
         return "".join(c for c in query if c.isalnum() or c in " .-_")[:200].strip()
 
+    def _semantic_paths(self, query: str, limit: int) -> list[str]:
+        if not self._embed_fn or not query.strip():
+            return []
+        try:
+            q_vec = self._embed_fn(query)
+        except Exception:
+            return []
+        if not q_vec:
+            return []
+        from .resources.embeddings import cosine_similarity, unpack_vector
+
+        with self._lock:
+            vrows = self._db.execute("SELECT path, vec FROM file_vectors").fetchall()
+        scored = [
+            (cosine_similarity(q_vec, unpack_vector(r["vec"])), str(r["path"]))
+            for r in vrows
+        ]
+        scored = [p for p in scored if p[0] > 0.15]
+        scored.sort(key=lambda p: p[0], reverse=True)
+        return [p for _, p in scored[:limit]]
+
     def search(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
         safe = self._safe_fts(query)
         if not safe:
             return []
+        fetch_n = max(limit * 3, 20)
         with self._lock:
             try:
                 rows = self._db.execute(
@@ -150,11 +200,29 @@ class FileIndex:
                     'snippet(file_fts, 1, ">>>", "<<<", "...", 40) as snippet '
                     'FROM indexed_files f JOIN file_fts ON file_fts.rowid = f.rowid '
                     'WHERE file_fts MATCH ? ORDER BY rank LIMIT ?',
-                    (f'"{safe}"', limit),
+                    (f'"{safe}"', fetch_n),
                 ).fetchall()
-                return [dict(r) for r in rows]
             except sqlite3.OperationalError:
-                return []
+                rows = []
+        lexical = {str(r["path"]): dict(r) for r in rows}
+        sem_paths = self._semantic_paths(query, fetch_n)
+        if not sem_paths:
+            return list(lexical.values())[:limit]
+        from .resources.embeddings import rrf_fuse
+
+        fused = rrf_fuse(list(lexical), sem_paths, limit=limit)
+        missing = [p for p in fused if p not in lexical]
+        if missing:
+            qmarks = ",".join("?" for _ in missing)
+            with self._lock:
+                extra = self._db.execute(
+                    f"SELECT path, name, ext, size, indexed_at, substr(content, 1, 200) as snippet "
+                    f"FROM indexed_files WHERE path IN ({qmarks})",
+                    missing,
+                ).fetchall()
+            for er in extra:
+                lexical[str(er["path"])] = dict(er)
+        return [lexical[p] for p in fused if p in lexical]
 
     def search_names(self, query: str, limit: int = 30) -> list[dict[str, Any]]:
         with self._lock:

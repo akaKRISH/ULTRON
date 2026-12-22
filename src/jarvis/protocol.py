@@ -77,6 +77,15 @@ class VoiceTrain(_Client):
     action: Literal["start", "skip", "cancel"]
 
 
+class VoicePtt(_Client):
+    type: Literal["voice.ptt"]
+    action: Literal["start", "stop", "toggle"] = "toggle"
+
+
+class VoiceStopSpeaking(_Client):
+    type: Literal["voice.stop_speaking"]
+
+
 class WakeCalibrate(_Client):
     type: Literal["wake.calibrate"]
 
@@ -110,9 +119,22 @@ class RunCenter(_Client):
     poll: bool = False
 
 
+class ResourcesAction(_Client):
+    type: Literal["resources.action"]
+    action: Literal["refresh", "set_profile", "run_benchmarks", "unload_model"]
+    profile: Literal["auto", "idle", "interactive", "intensive", "low_resource", "battery"] | None = None
+    model: str = Field("", max_length=120)
+
+
+class StartupAction(_Client):
+    type: Literal["startup.action"]
+    action: Literal["enable", "disable", "start_now", "refresh"]
+
+
 ClientMessage = Annotated[
     Hello | UserMessage | RunCancel | ApprovalRespond | ConversationNew | SettingsSet | SecretSet
-    | ProvidersRefresh | AuditQuery | WindowControl | WakeCalibrate | VoiceTrain | VoicePreview | SelfHeal | ClientError | RunCenter,
+    | ProvidersRefresh | AuditQuery | WindowControl | WakeCalibrate | VoiceTrain | VoicePreview
+    | VoicePtt | VoiceStopSpeaking | SelfHeal | ClientError | RunCenter | ResourcesAction | StartupAction,
     Field(discriminator="type"),
 ]
 client_adapter: TypeAdapter[ClientMessage] = TypeAdapter(ClientMessage)
@@ -120,7 +142,8 @@ client_adapter: TypeAdapter[ClientMessage] = TypeAdapter(ClientMessage)
 CLIENT_TYPES = frozenset({
     "hello", "user.message", "run.cancel", "approval.respond", "conversation.new", "settings.set", "secret.set",
     "providers.refresh", "audit.query", "window.control", "wake.calibrate", "voice.train", "voice.preview",
-    "selfheal.action", "client.error", "runs.action",
+    "voice.ptt", "voice.stop_speaking", "selfheal.action", "client.error", "runs.action", "resources.action",
+    "startup.action",
 })
 
 SERVER_TYPES = frozenset({
@@ -132,6 +155,7 @@ SERVER_TYPES = frozenset({
     "telegram.message", "ha.state",
     "bg_task.update", "bg_task.step", "research.progress", "research.done",
     "runs.page", "routine.fire", "routine.result", "undo.pushed", "verify.result", "ladder.stats",
+    "resources",
 })
 
 AgentState = Literal["idle", "thinking", "acting", "awaiting_approval", "error"]

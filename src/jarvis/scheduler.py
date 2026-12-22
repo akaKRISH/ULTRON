@@ -120,8 +120,9 @@ def _parse_schedule(schedule: str, from_time: datetime | None = None) -> datetim
 class Scheduler:
     """Persistent task scheduler running in an asyncio loop."""
 
-    def __init__(self, db_path: Path | str) -> None:
+    def __init__(self, db_path: Path | str, *, workload_scheduler: Any = None) -> None:
         self._lock = threading.Lock()
+        self._workload_scheduler = workload_scheduler
         self._db = sqlite3.connect(str(db_path), check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         self._db.execute("PRAGMA foreign_keys = ON")
@@ -131,6 +132,9 @@ class Scheduler:
         self._handlers: dict[str, Callable[[dict[str, Any]], Awaitable[Any]]] = {}
         self._running = False
         self._watchers: dict[str, asyncio.Task[None]] = {}
+
+    def set_workload_scheduler(self, workload_scheduler: Any) -> None:
+        self._workload_scheduler = workload_scheduler
 
     def close(self) -> None:
         self._running = False
@@ -211,8 +215,11 @@ class Scheduler:
                 "ORDER BY next_run_at LIMIT 20", (now,)
             ).fetchall()
         fired = 0
+        bg_ok = self._workload_scheduler.can_run_background("bg_task") if self._workload_scheduler else True
         for task in due:
             task = dict(task)
+            if not bg_ok and task.get("type") not in ("timer", "reminder"):
+                continue
             await self._fire(task)
             fired += 1
         return fired

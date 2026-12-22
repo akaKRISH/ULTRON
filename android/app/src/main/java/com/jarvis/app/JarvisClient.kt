@@ -42,6 +42,9 @@ class JarvisClient(private val scope: CoroutineScope) {
     private val _theme = MutableStateFlow("ion")
     val theme: StateFlow<String> = _theme
 
+    private val _voiceState = MutableStateFlow("idle")
+    val voiceState: StateFlow<String> = _voiceState
+
     private var currentDelta = StringBuilder()
     private var currentRunId = ""
 
@@ -195,6 +198,9 @@ class JarvisClient(private val scope: CoroutineScope) {
                     val settings = msg.optJSONObject("settings")
                     if (settings != null) _theme.value = settings.optString("theme", "ion")
                 }
+                "voice.session" -> {
+                    _voiceState.value = msg.optString("state", "idle")
+                }
                 "notice" -> {
                     // Silently handle notices
                 }
@@ -238,6 +244,19 @@ class JarvisClient(private val scope: CoroutineScope) {
 
     fun cancel() {
         val msg = JSONObject().apply { put("type", "run.cancel") }
+        ws?.send(msg.toString())
+    }
+
+    fun sendVoicePtt(action: String = "toggle") {
+        val msg = JSONObject().apply {
+            put("type", "voice.ptt")
+            put("action", action)
+        }
+        ws?.send(msg.toString())
+    }
+
+    fun stopSpeaking() {
+        val msg = JSONObject().apply { put("type", "voice.stop_speaking") }
         ws?.send(msg.toString())
     }
 
